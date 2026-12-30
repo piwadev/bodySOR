@@ -5,6 +5,7 @@ pub mod admin;
 pub mod catalog;
 pub mod economy;
 pub mod font;
+pub mod native_pack;
 pub mod png_out;
 pub mod preview;
 pub mod render;

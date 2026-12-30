@@ -1,0 +1,762 @@
+//! Interactive action handlers, live game bridge dispatch, purchase confirmation,
+//! preview-while-browsing lifecycle, slider save/cancel, and debug report export.
+
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use bodysor_core::admin;
+use bodysor_core::catalog::ItemOverride;
+use bodysor_core::economy::{outfit_effective_price, purchase_item, purchase_outfit};
+use bodysor_core::preview::{PreviewAction, PreviewTarget};
+use bodysor_core::sliders::{BODY_CONTROLS, BODY_PRESETS, FACE_CONTROLS, FIT_CONTROLS, HEIGHT_MAX_PCT, HEIGHT_MIN_PCT};
+use bodysor_core::storage::{save_state, try_auto_migrate_visesor};
+use bodysor_core::ui::MainTab;
+
+#[cfg(windows)]
+use crate::game::bodysor_bridge::{self, BridgeCmd, BridgeResultKind};
+
+use super::theme::*;
+use super::{BodySorStudio, PendingCommit};
+
+pub fn now_unix() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+impl BodySorStudio {
+    pub fn toast(&mut self, msg: impl Into<String>, is_err: bool) {
+        self.toast = Some((msg.into(), is_err, Instant::now()));
+        self.version = self.version.wrapping_add(1);
+    }
+
+    pub fn persist(&mut self) {
+        if let Err(e) = save_state(&self.state, &self.state_path) {
+            self.toast(format!("Save warning: {e:?}"), true);
+        }
+    }
+
+    /// Computes currently worn hashes in the same non-layered category that must be replaced.
+    pub fn replace_hashes_for_item(&self, item_id: u32) -> Vec<u32> {
+        let Some(it) = self.catalog.get(item_id) else { return Vec::new() };
+        let mut out = Vec::new();
+        if let Some(&prev) = self.state.active_profile().equipped.get(&it.cat) {
+            if prev != item_id {
+                out.push(prev);
+            }
+        }
+        out
+    }
+
+    pub fn load_sliders_from_profile(&mut self) {
+        let prof = self.state.active_profile();
+        for (i, c) in BODY_CONTROLS.iter().enumerate() {
+            self.body_sliders_pct[i] = *prof.body_sliders.get(c.key).unwrap_or(&0.0);
+        }
+        self.height_pct = prof.height_pct.clamp(HEIGHT_MIN_PCT, HEIGHT_MAX_PCT);
+        for (i, c) in FACE_CONTROLS.iter().enumerate() {
+            self.face_sliders_pct[i] = *prof.face_sliders.get(c.key).unwrap_or(&0.0);
+        }
+        for (i, c) in FIT_CONTROLS.iter().enumerate() {
+            self.fit_sliders_cm[i] = *prof.fit_sliders.get(c.key).unwrap_or(&0.0);
+        }
+        self.sliders_dirty = false;
+    }
+
+    /// Pushes current slider buffers live to the game ped.
+    pub fn push_all_sliders_live(&self) {
+        #[cfg(windows)]
+        {
+            let mut body_raw = [0.0f32; 36];
+            for i in 0..36 {
+                body_raw[i] = (self.body_sliders_pct[i] / 100.0).clamp(-0.5, 1.5);
+            }
+            bodysor_bridge::enqueue(BridgeCmd::SetAllBodySliders { values: body_raw });
+            bodysor_bridge::enqueue(BridgeCmd::ApplyMorphs {
+                height_pct: self.height_pct,
+                face_pct: self.face_sliders_pct,
+                fit_cm: self.fit_sliders_cm,
+            });
+        }
+    }
+
+    /// Applies the active character's full saved appearance (worn items + sliders) live.
+    pub fn auto_load_active_character(&mut self) {
+        self.load_sliders_from_profile();
+        self.push_all_sliders_live();
+        #[cfg(windows)]
+        {
+            let worn = self.state.active_profile().all_worn_items();
+            if !worn.is_empty() {
+                let id = bodysor_bridge::next_cmd_id();
+                bodysor_bridge::enqueue(BridgeCmd::EquipOutfit { id, items: worn });
+            }
+        }
+    }
+
+    pub fn push_camera(&self) {
+        #[cfg(windows)]
+        {
+            let active = self.open && self.game_connected;
+            bodysor_bridge::enqueue(BridgeCmd::SetCamera {
+                active,
+                preset: self.cam_preset,
+                yaw_deg: self.cam_yaw,
+                zoom: self.cam_zoom,
+            });
+        }
+    }
+
+    pub fn trigger_focus_preview(&mut self, item_id: u32) {
+        let lbl = self.catalog.get(item_id).map_or("Item", |i| i.name.as_str()).to_string();
+        let act = self.preview.on_focus(
+            self.state.settings.preview_while_browsing,
+            PreviewTarget { items: vec![item_id], label: lbl },
+            self.elapsed_ms,
+        );
+        self.apply_preview_action(act);
+    }
+
+    pub fn apply_preview_action(&mut self, act: PreviewAction) {
+        match act {
+            PreviewAction::ApplyTemporary(target) => {
+                #[cfg(windows)]
+                if !target.items.is_empty() {
+                    let id = bodysor_bridge::next_cmd_id();
+                    if target.items.len() == 1 {
+                        let h = target.items[0];
+                        let replace_hashes = self.replace_hashes_for_item(h);
+                        bodysor_bridge::enqueue(BridgeCmd::PreviewItem { id, item_hash: h, replace_hashes });
+                    } else {
+                        bodysor_bridge::enqueue(BridgeCmd::PreviewOutfit { id, items: target.items });
+                    }
+                }
+            }
+            PreviewAction::RestoreWorn => {
+                #[cfg(windows)]
+                {
+                    let id = bodysor_bridge::next_cmd_id();
+                    bodysor_bridge::enqueue(BridgeCmd::CancelPreview { id });
+                }
+            }
+            PreviewAction::None => {}
+        }
+    }
+
+    pub fn cancel_active_preview(&mut self) {
+        let act = self.preview.cancel();
+        self.apply_preview_action(act);
+    }
+
+    pub fn update_slider_drag(&mut self, mx: i32) {
+        let Some((target, x0, x1)) = self.dragging_slider else { return };
+        let t = ((mx - x0) as f32 / (x1 - x0).max(1) as f32).clamp(0.0, 1.0);
+        self.sliders_dirty = true;
+        match target {
+            DragTarget::Body(idx) => {
+                let lo = self.state.admin.slider_limits.body_min_pct;
+                let hi = self.state.admin.slider_limits.body_max_pct;
+                let pct = (lo + t * (hi - lo)).round();
+                self.body_sliders_pct[idx] = pct;
+                #[cfg(windows)]
+                bodysor_bridge::enqueue(BridgeCmd::SetBodySlider { control_idx: idx, value: (pct / 100.0).clamp(-0.5, 1.5) });
+            }
+            DragTarget::Height => {
+                let hi = self.state.admin.slider_limits.height_max_pct.min(HEIGHT_MAX_PCT);
+                let pct = (HEIGHT_MIN_PCT + t * (hi - HEIGHT_MIN_PCT)).round();
+                self.height_pct = pct;
+                #[cfg(windows)]
+                bodysor_bridge::enqueue(BridgeCmd::SetHeight { pct });
+            }
+            DragTarget::Fit(idx) => {
+                let c = &FIT_CONTROLS[idx];
+                let cm = ((c.min_cm + t * (c.max_cm - c.min_cm)) * 2.0).round() / 2.0;
+                self.fit_sliders_cm[idx] = cm;
+                #[cfg(windows)]
+                bodysor_bridge::enqueue(BridgeCmd::SetFitSlider { idx, cm });
+            }
+            DragTarget::Face(idx) => {
+                let lo = self.state.admin.slider_limits.face_min_pct;
+                let hi = self.state.admin.slider_limits.face_max_pct;
+                let pct = (lo + t * (hi - lo)).round();
+                self.face_sliders_pct[idx] = pct;
+                #[cfg(windows)]
+                bodysor_bridge::enqueue(BridgeCmd::SetFaceSlider { idx, pct });
+            }
+        }
+        self.version = self.version.wrapping_add(1);
+    }
+
+    pub fn save_debug_report(&mut self) {
+        #[cfg(windows)]
+        let diag_lines = bodysor_bridge::diag_dump();
+        #[cfg(not(windows))]
+        let diag_lines: Vec<String> = Vec::new();
+
+        let snap = crate::debug_report::BodySorReportSnapshot {
+            active_tab: self.tab.label().to_string(),
+            character: self.state.active_character.display_name().to_string(),
+            preview_while_browsing: self.state.settings.preview_while_browsing,
+            free_mode: self.state.settings.free_mode,
+            camera_summary: format!("preset={:?} yaw={:.1} zoom={:.2}", self.cam_preset, self.cam_yaw, self.cam_zoom),
+            runtime_summary: format!(
+                "connected={} metaped={} bodyshape={} pose_morphs={} worn={}",
+                self.game_connected, self.metaped_ready, self.bodyshape_ready, self.pose_morphs_ready, self.live_worn_count
+            ),
+            diag_lines,
+            scale: self.last_scale,
+        };
+        match crate::debug_report::save_bodysor_report(&snap) {
+            Ok(path) => self.toast(format!("Debug report saved: {}", path.file_name().unwrap_or_default().to_string_lossy()), false),
+            Err(e) => self.toast(format!("Report error: {e}"), true),
+        }
+    }
+
+    pub fn execute_hit(&mut self, action: HitAction) {
+        self.search_focused = false;
+        match action {
+            HitAction::SelectTab(t) => {
+                if self.tab != t {
+                    self.cancel_active_preview();
+                    self.tab = t;
+                    self.category_idx = 0;
+                    self.item_cursor = 0;
+                    self.item_scroll = 0;
+                    if t == MainTab::FaceDetails || t == MainTab::Makeup || t == MainTab::Hairstyles {
+                        self.cam_preset = bodysor_core::ui::CameraPreset::FaceCloseUp;
+                        self.push_camera();
+                    } else if t == MainTab::Body || t == MainTab::Outfits || t == MainTab::Wardrobe || t == MainTab::Store {
+                        self.cam_preset = bodysor_core::ui::CameraPreset::FullBody;
+                        self.push_camera();
+                    }
+                }
+            }
+            HitAction::TogglePreviewWhileBrowsing => {
+                self.state.settings.preview_while_browsing = !self.state.settings.preview_while_browsing;
+                if !self.state.settings.preview_while_browsing {
+                    self.cancel_active_preview();
+                }
+                self.persist();
+            }
+            HitAction::SelectCategory(ci) => {
+                self.category_idx = ci;
+                self.item_cursor = 0;
+                self.item_scroll = 0;
+            }
+            HitAction::SelectItemRow(idx) => {
+                let items = self.filtered_items();
+                if let Some(&id) = items.get(idx) {
+                    let was_same = self.item_cursor == idx && self.preview.is_previewing_item(id);
+                    self.item_cursor = idx;
+                    if was_same {
+                        // Second click while previewing confirms wearing/buying!
+                        self.execute_hit(HitAction::PrimaryItemAction(id));
+                    } else {
+                        self.trigger_focus_preview(id);
+                    }
+                }
+            }
+            HitAction::PrimaryItemAction(item_id) => {
+                let owned = self.state.owned_items.contains(&item_id);
+                if !owned && !self.state.settings.free_mode {
+                    self.modal = ModalKind::ConfirmPurchaseItem(item_id);
+                } else {
+                    self.commit_item_now(item_id, false);
+                }
+            }
+            HitAction::RemoveItemAction(item_id) => {
+                let _ = self.state.unequip_item(&self.catalog, item_id);
+                #[cfg(windows)]
+                {
+                    let id = bodysor_bridge::next_cmd_id();
+                    bodysor_bridge::enqueue(BridgeCmd::RemoveItem { id, item_hash: item_id });
+                }
+                self.persist();
+                self.toast("Item unequipped", false);
+            }
+            HitAction::CycleFilter => {
+                self.filter = self.filter.next();
+                self.item_cursor = 0;
+                self.item_scroll = 0;
+            }
+            HitAction::CycleSort => {
+                self.sort = self.sort.next();
+                self.item_cursor = 0;
+                self.item_scroll = 0;
+            }
+            HitAction::FocusSearch => { self.search_focused = true; }
+            HitAction::ClearSearch => {
+                self.search_query.clear();
+                self.item_cursor = 0;
+                self.item_scroll = 0;
+            }
+            HitAction::SelectSliderSubTab(st) => { self.slider_subtab = st; }
+            HitAction::SelectBodyGroup(gi) => { self.body_group = gi; }
+            HitAction::SelectFaceSubTab(st) => {
+                self.face_subtab = st;
+                self.category_idx = 0;
+                self.item_cursor = 0;
+                self.item_scroll = 0;
+            }
+            HitAction::SelectFaceSection(si) => { self.face_section = si; }
+            HitAction::DragSlider { target, x0, x1 } => {
+                self.dragging_slider = Some((target, x0, x1));
+                self.update_slider_drag(self.last_mouse.0);
+            }
+            HitAction::ResetSingleSlider(target) => {
+                self.sliders_dirty = true;
+                match target {
+                    DragTarget::Body(i) => {
+                        self.body_sliders_pct[i] = 0.0;
+                        #[cfg(windows)]
+                        bodysor_bridge::enqueue(BridgeCmd::SetBodySlider { control_idx: i, value: 0.0 });
+                    }
+                    DragTarget::Height => {
+                        self.height_pct = 100.0;
+                        #[cfg(windows)]
+                        bodysor_bridge::enqueue(BridgeCmd::SetHeight { pct: 100.0 });
+                    }
+                    DragTarget::Fit(i) => {
+                        self.fit_sliders_cm[i] = 0.0;
+                        #[cfg(windows)]
+                        bodysor_bridge::enqueue(BridgeCmd::SetFitSlider { idx: i, cm: 0.0 });
+                    }
+                    DragTarget::Face(i) => {
+                        self.face_sliders_pct[i] = 0.0;
+                        #[cfg(windows)]
+                        bodysor_bridge::enqueue(BridgeCmd::SetFaceSlider { idx: i, pct: 0.0 });
+                    }
+                }
+            }
+            HitAction::SaveSliders => {
+                for (i, c) in BODY_CONTROLS.iter().enumerate() {
+                    self.state.set_body_slider(c.key, self.body_sliders_pct[i]);
+                }
+                self.state.set_height_pct(self.height_pct);
+                for (i, c) in FACE_CONTROLS.iter().enumerate() {
+                    self.state.set_face_slider(c.key, self.face_sliders_pct[i]);
+                }
+                for (i, c) in FIT_CONTROLS.iter().enumerate() {
+                    self.state.set_fit_slider(c.key, self.fit_sliders_cm[i]);
+                }
+                self.sliders_dirty = false;
+                self.persist();
+                self.toast("Saved body, height, fit & face sliders", false);
+            }
+            HitAction::CancelSliders => {
+                self.load_sliders_from_profile();
+                self.push_all_sliders_live();
+                self.toast("Reverted unsaved slider changes", false);
+            }
+            HitAction::ResetAllBodySliders => {
+                self.body_sliders_pct = [0.0; 36];
+                self.sliders_dirty = true;
+                #[cfg(windows)]
+                bodysor_bridge::enqueue(BridgeCmd::ResetBodySliders);
+                self.toast("Body sliders reset (click Save to keep)", false);
+            }
+            HitAction::ResetAllFaceSliders => {
+                self.face_sliders_pct = [0.0; 30];
+                self.sliders_dirty = true;
+                #[cfg(windows)]
+                bodysor_bridge::enqueue(BridgeCmd::ResetFaceSliders);
+                self.toast("Face sliders reset (click Save to keep)", false);
+            }
+            HitAction::ResetHeightAndFit => {
+                self.height_pct = 100.0;
+                self.fit_sliders_cm = [0.0; 8];
+                self.sliders_dirty = true;
+                #[cfg(windows)]
+                {
+                    bodysor_bridge::enqueue(BridgeCmd::SetHeight { pct: 100.0 });
+                    bodysor_bridge::enqueue(BridgeCmd::ResetFitSliders);
+                }
+                self.toast("Height & fit reset (click Save to keep)", false);
+            }
+            HitAction::ApplyBodyPreset(pi) => {
+                if let Some(preset) = BODY_PRESETS.get(pi) {
+                    self.body_sliders_pct = [0.0; 36];
+                    for &(key, pct) in preset.values {
+                        if let Some(pos) = BODY_CONTROLS.iter().position(|c| c.key == key) {
+                            self.body_sliders_pct[pos] = pct;
+                        }
+                    }
+                    self.sliders_dirty = true;
+                    self.push_all_sliders_live();
+                    self.toast(format!("Applied preset: {}", preset.name), false);
+                }
+            }
+            HitAction::SelectOutfitsSubTab(st) => { self.outfits_subtab = st; }
+            HitAction::SelectOutfitRow(idx) => {
+                self.outfit_cursor = idx;
+                let g = self.state.active_character.gender();
+                let outfits: Vec<_> = self.catalog.premade_outfits.iter().filter(|o| o.enabled && o.gender.matches(g)).cloned().collect();
+                if let Some(o) = outfits.get(idx) {
+                    let act = self.preview.on_focus(
+                        self.state.settings.preview_while_browsing,
+                        PreviewTarget { items: o.items.clone(), label: o.name.clone() },
+                        self.elapsed_ms,
+                    );
+                    self.apply_preview_action(act);
+                }
+            }
+            HitAction::PrimaryPremadeOutfit(oid) => {
+                let owned = self.state.owned_outfits.contains(&oid);
+                let eff = outfit_effective_price(&self.state, &self.catalog, &oid);
+                if !owned && eff > 0 && !self.state.settings.free_mode {
+                    self.modal = ModalKind::ConfirmPurchaseOutfit(oid);
+                } else {
+                    self.commit_outfit_now(oid, !owned);
+                }
+            }
+            HitAction::CreateCustomOutfitPrompt => {
+                self.text_buf.clear();
+                self.modal = ModalKind::NewOutfitName;
+            }
+            HitAction::EquipCustomOutfit(cid) => {
+                let items = self.state.active_profile().custom_outfits.iter().find(|o| o.id == cid).map(|o| o.items.clone());
+                if let Some(items) = items {
+                    for &it in &items { let _ = self.state.equip_item(&self.catalog, it); }
+                    #[cfg(windows)]
+                    {
+                        let id = bodysor_bridge::next_cmd_id();
+                        bodysor_bridge::enqueue(BridgeCmd::EquipOutfit { id, items });
+                    }
+                    self.persist();
+                    self.toast("Equipped custom outfit", false);
+                }
+            }
+            HitAction::UpdateCustomOutfit(cid) => {
+                if self.state.update_custom_outfit(&cid) {
+                    self.persist();
+                    self.toast("Updated custom outfit with current clothes", false);
+                }
+            }
+            HitAction::DuplicateCustomOutfit(cid) => {
+                if self.state.duplicate_custom_outfit(&cid, now_unix()).is_some() {
+                    self.persist();
+                    self.toast("Duplicated custom outfit", false);
+                }
+            }
+            HitAction::RenameCustomOutfitPrompt(cid) => {
+                self.text_buf = self.state.active_profile().custom_outfits.iter().find(|o| o.id == cid).map_or_else(String::new, |o| o.name.clone());
+                self.modal = ModalKind::RenameOutfit(cid);
+            }
+            HitAction::DeleteCustomOutfit(cid) => {
+                if self.state.delete_custom_outfit(&cid) {
+                    self.persist();
+                    self.toast("Deleted custom outfit", false);
+                }
+            }
+            HitAction::ToggleOutfitStripped => {
+                #[cfg(windows)]
+                {
+                    let id = bodysor_bridge::next_cmd_id();
+                    bodysor_bridge::enqueue(BridgeCmd::ToggleOutfit { id });
+                }
+                #[cfg(not(windows))]
+                { self.outfit_stripped = !self.outfit_stripped; }
+            }
+            HitAction::SelectCameraPreset(p) => {
+                self.cam_preset = p;
+                self.cam_yaw = 0.0;
+                self.push_camera();
+            }
+            HitAction::CameraYaw(d) => {
+                self.cam_yaw = (self.cam_yaw + d) % 360.0;
+                self.push_camera();
+            }
+            HitAction::CameraZoom(d) => {
+                self.cam_zoom = (self.cam_zoom + d).clamp(0.5, 2.2);
+                self.push_camera();
+            }
+            HitAction::SaveCharPrompt => {
+                self.text_buf.clear();
+                self.modal = ModalKind::SaveCharName;
+            }
+            HitAction::LoadSavedChar(sid) => {
+                if self.state.load_appearance(&sid) {
+                    self.auto_load_active_character();
+                    self.persist();
+                    self.toast("Loaded saved appearance", false);
+                }
+            }
+            HitAction::DeleteSavedChar(sid) => {
+                if self.state.delete_appearance(&sid) {
+                    self.persist();
+                    self.toast("Deleted saved appearance", false);
+                }
+            }
+            HitAction::SwitchCharacter(who) => {
+                self.cancel_active_preview();
+                self.state.active_character = who;
+                self.category_idx = 0;
+                self.item_cursor = 0;
+                self.item_scroll = 0;
+                self.auto_load_active_character();
+                self.persist();
+            }
+            HitAction::ToggleFreeMode => {
+                self.state.settings.free_mode = !self.state.settings.free_mode;
+                self.persist();
+            }
+            HitAction::StartRebindOpenKey => { self.rebinding_open_key = true; }
+            HitAction::ManualSave => {
+                self.persist();
+                self.toast("Saved bodySOR state & backup", false);
+            }
+            HitAction::RunViseSorMigration => {
+                self.state.migrated_from_visesor = false;
+                if let Some(rep) = try_auto_migrate_visesor(&mut self.state) {
+                    self.auto_load_active_character();
+                    self.persist();
+                    self.toast(format!("Imported {} Jason & {} Lucia controls from viseSOR", rep.jason_controls, rep.lucia_controls), false);
+                } else {
+                    self.toast("No viseSOR body shape settings file found to import", true);
+                }
+            }
+            HitAction::SaveDebugReport => { self.save_debug_report(); }
+            HitAction::SelectAdminSubTab(st) => { self.admin_subtab = st; }
+            HitAction::ToggleAdminLock => {
+                let ts = now_unix();
+                if self.state.admin.unlocked {
+                    admin::lock(&mut self.state, ts);
+                    self.toast("Management panel locked", false);
+                } else {
+                    admin::unlock(&mut self.state, ts);
+                    self.toast("Management panel unlocked", false);
+                }
+                self.persist();
+            }
+            HitAction::OpenAdminPinPrompt => {
+                self.text_buf.clear();
+                self.modal = ModalKind::AdminPinEntry;
+            }
+            HitAction::OpenAdminSetPinPrompt => {
+                self.text_buf.clear();
+                self.modal = ModalKind::AdminSetPin;
+            }
+            HitAction::AdminToggleItemEnabled(id) => {
+                let cur = self.catalog.get(id).map_or(true, |i| i.enabled);
+                let ov = ItemOverride { enabled: Some(!cur), ..Default::default() };
+                if admin::edit_item(&mut self.state, &mut self.catalog, id, ov, now_unix()).is_ok() {
+                    self.persist();
+                }
+            }
+            HitAction::AdminToggleItemFeatured(id) => {
+                let cur = self.catalog.get(id).map_or(false, |i| i.featured);
+                let ov = ItemOverride { featured: Some(!cur), ..Default::default() };
+                if admin::edit_item(&mut self.state, &mut self.catalog, id, ov, now_unix()).is_ok() {
+                    self.persist();
+                }
+            }
+            HitAction::AdminEditItemPricePrompt(id) => {
+                self.text_buf = self.catalog.get(id).map_or_else(String::new, |i| i.base_price.to_string());
+                self.modal = ModalKind::AdminEditPrice(id);
+            }
+            HitAction::AdminGrantItem(id) => {
+                if admin::grant_item(&mut self.state, id, now_unix()).is_ok() {
+                    self.persist();
+                    self.toast("Granted item to wardrobe", false);
+                }
+            }
+            HitAction::AdminRevokeItem(id) => {
+                if admin::revoke_item(&mut self.state, id, now_unix()).is_ok() {
+                    self.persist();
+                    self.toast("Revoked item from wardrobe", false);
+                }
+            }
+            HitAction::AdminGrantOutfit(oid) => {
+                if admin::grant_outfit(&mut self.state, &self.catalog, &oid, now_unix()).is_ok() {
+                    self.persist();
+                    self.toast("Granted pre-made outfit", false);
+                }
+            }
+            HitAction::AdminResetCharacter => {
+                let who = self.state.active_character.clone();
+                if admin::reset_character(&mut self.state, &who, now_unix()).is_ok() {
+                    self.auto_load_active_character();
+                    self.persist();
+                    self.toast("Reset active character appearance & sliders", false);
+                }
+            }
+            HitAction::AdminAdjustLimit { field, delta } => {
+                let mut lim = self.state.admin.slider_limits.clone();
+                match field {
+                    0 => lim.body_min_pct = (lim.body_min_pct + delta).clamp(-100.0, 0.0),
+                    1 => lim.body_max_pct = (lim.body_max_pct + delta).clamp(50.0, 150.0),
+                    2 => lim.height_max_pct = (lim.height_max_pct + delta).clamp(105.0, 125.0),
+                    3 => lim.face_min_pct = (lim.face_min_pct + delta).clamp(-100.0, 0.0),
+                    _ => lim.face_max_pct = (lim.face_max_pct + delta).clamp(25.0, 100.0),
+                }
+                if admin::set_slider_limits(&mut self.state, lim, now_unix()).is_ok() {
+                    self.persist();
+                }
+            }
+            HitAction::ConfirmModal => { self.submit_modal(); }
+            HitAction::CloseModal => { self.modal = ModalKind::None; }
+            HitAction::CloseMenu => {
+                self.cancel_active_preview();
+                self.open = false;
+                crate::knobs::set_bodysor_open(false);
+                self.push_camera();
+            }
+        }
+        self.version = self.version.wrapping_add(1);
+    }
+
+    fn commit_item_now(&mut self, item_id: u32, buy: bool) {
+        let _ = self.preview.cancel();
+        #[cfg(windows)]
+        if self.game_connected && self.metaped_ready {
+            let cmd_id = bodysor_bridge::next_cmd_id();
+            let replace_hashes = self.replace_hashes_for_item(item_id);
+            self.pending_commits.push(PendingCommit::Item { cmd_id, item_id, buy });
+            bodysor_bridge::enqueue(BridgeCmd::EquipItem { id: cmd_id, item_hash: item_id, replace_hashes });
+            return;
+        }
+        // Offline / preview mode fallback
+        if buy {
+            if let Err(e) = purchase_item(&mut self.state, &self.catalog, item_id) {
+                self.toast(format!("Purchase failed: {e:?}"), true);
+                return;
+            }
+        } else if self.state.settings.free_mode {
+            self.state.owned_items.insert(item_id);
+        }
+        let _ = self.state.equip_item(&self.catalog, item_id);
+        self.persist();
+        self.toast(if buy { "Purchased & equipped item" } else { "Item equipped" }, false);
+    }
+
+    fn commit_outfit_now(&mut self, outfit_id: String, buy: bool) {
+        let _ = self.preview.cancel();
+        let Some(o) = self.catalog.outfit_by_id(&outfit_id).cloned() else { return };
+        #[cfg(windows)]
+        if self.game_connected && self.metaped_ready {
+            let cmd_id = bodysor_bridge::next_cmd_id();
+            self.pending_commits.push(PendingCommit::Outfit { cmd_id, outfit_id, items: o.items.clone(), buy });
+            bodysor_bridge::enqueue(BridgeCmd::EquipOutfit { id: cmd_id, items: o.items });
+            return;
+        }
+        if buy {
+            if let Err(e) = purchase_outfit(&mut self.state, &self.catalog, &outfit_id) {
+                self.toast(format!("Purchase failed: {e:?}"), true);
+                return;
+            }
+        }
+        for &it in &o.items {
+            self.state.owned_items.insert(it);
+            let _ = self.state.equip_item(&self.catalog, it);
+        }
+        self.persist();
+        self.toast(if buy { "Purchased & equipped outfit" } else { "Equipped outfit" }, false);
+    }
+
+    fn submit_modal(&mut self) {
+        let modal = std::mem::replace(&mut self.modal, ModalKind::None);
+        let txt = self.text_buf.trim().to_string();
+        match modal {
+            ModalKind::ConfirmPurchaseItem(id) => self.commit_item_now(id, true),
+            ModalKind::ConfirmPurchaseOutfit(oid) => self.commit_outfit_now(oid, true),
+            ModalKind::NewOutfitName => {
+                let name = if txt.is_empty() { "Custom Outfit".to_string() } else { txt };
+                let worn = self.state.active_profile().all_worn_items();
+                self.state.create_custom_outfit(name, worn, now_unix());
+                self.persist();
+                self.toast("Saved custom outfit", false);
+            }
+            ModalKind::RenameOutfit(cid) => {
+                if !txt.is_empty() && self.state.rename_custom_outfit(&cid, txt) {
+                    self.persist();
+                    self.toast("Renamed custom outfit", false);
+                }
+            }
+            ModalKind::SaveCharName => {
+                let name = if txt.is_empty() { format!("{} Look", self.state.active_character.display_name()) } else { txt };
+                self.state.save_appearance(name, now_unix());
+                self.persist();
+                self.toast("Saved character appearance snapshot", false);
+            }
+            ModalKind::AdminPinEntry => {
+                match admin::unlock_with_pin(&mut self.state, &txt, now_unix()) {
+                    Ok(()) => { self.persist(); self.toast("Management unlocked", false); }
+                    Err(_) => { self.persist(); self.toast("Incorrect PIN", true); }
+                }
+            }
+            ModalKind::AdminSetPin => {
+                match admin::set_pin(&mut self.state, &txt, now_unix()) {
+                    Ok(()) => {
+                        self.persist();
+                        self.toast(if txt.is_empty() { "Cleared PIN (local toggle active)" } else { "Updated Management PIN" }, false);
+                    }
+                    Err(_) => self.toast("PIN must be 4-16 characters (or blank to clear)", true),
+                }
+            }
+            ModalKind::AdminEditPrice(id) => {
+                if let Ok(price) = txt.parse::<u32>() {
+                    let ov = ItemOverride { price: Some(price), ..Default::default() };
+                    if admin::edit_item(&mut self.state, &mut self.catalog, id, ov, now_unix()).is_ok() {
+                        self.persist();
+                        self.toast(format!("Updated item price to ${price}"), false);
+                    }
+                } else {
+                    self.toast("Enter a valid whole number price", true);
+                }
+            }
+            ModalKind::None => {}
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn drain_bridge_results(&mut self) {
+        for res in bodysor_bridge::drain_results() {
+            if let BridgeResultKind::ToggleOutfit { stripped } = res.kind {
+                self.outfit_stripped = stripped;
+                if res.ok {
+                    self.toast(if stripped { "Outfit hidden (base preserved)" } else { "Outfit restored" }, false);
+                } else {
+                    self.toast(res.message, true);
+                }
+                continue;
+            }
+            if let Some(pos) = self.pending_commits.iter().position(|p| match p {
+                PendingCommit::Item { cmd_id, .. } | PendingCommit::Outfit { cmd_id, .. } => *cmd_id == res.id,
+            }) {
+                let commit = self.pending_commits.remove(pos);
+                if !res.ok {
+                    self.toast(format!("Not charged: {}", res.message), true);
+                    continue;
+                }
+                match commit {
+                    PendingCommit::Item { item_id, buy, .. } => {
+                        if buy {
+                            if let Err(e) = purchase_item(&mut self.state, &self.catalog, item_id) {
+                                self.toast(format!("Purchase error: {e:?}"), true);
+                                continue;
+                            }
+                        } else if self.state.settings.free_mode {
+                            self.state.owned_items.insert(item_id);
+                        }
+                        let _ = self.state.equip_item(&self.catalog, item_id);
+                        self.persist();
+                        self.toast(if buy { "Purchased & equipped" } else { "Equipped" }, false);
+                    }
+                    PendingCommit::Outfit { outfit_id, items, buy, .. } => {
+                        if buy {
+                            if let Err(e) = purchase_outfit(&mut self.state, &self.catalog, &outfit_id) {
+                                self.toast(format!("Purchase error: {e:?}"), true);
+                                continue;
+                            }
+                        }
+                        for it in items {
+                            self.state.owned_items.insert(it);
+                            let _ = self.state.equip_item(&self.catalog, it);
+                        }
+                        self.persist();
+                        self.toast(if buy { "Purchased & equipped outfit" } else { "Equipped outfit" }, false);
+                    }
+                }
+            } else if !res.ok {
+                self.toast(res.message, true);
+            }
+        }
+    }
+}

@@ -1,8 +1,17 @@
-//! Renders real Windows GDI antialiased proportional PNG previews of bodySOR Appearance Studio.
+//! Renders real Windows GDI antialiased proportional PNG previews of every bodySOR category.
 use std::path::PathBuf;
+use bodysor_core::admin;
 use bodysor_core::preview::PreviewTarget;
+use bodysor_core::state::CharacterId;
 use bodysor_core::ui::{CameraPreset, MainTab};
-use cptn_trainer_menu::bodysor_ui::{BodySorStudio, SliderSubTab, StudioFonts};
+use cptn_trainer_menu::bodysor_ui::{BodySorStudio, FaceSubTab, SliderSubTab, StudioFonts};
+
+fn save_shot(studio: &mut BodySorStudio, w: u32, h: u32, fonts: &StudioFonts, path: &PathBuf) {
+    let backdrop = [22u8, 26, 36, 255];
+    let layers = studio.paint(w, h, fonts);
+    let rgba = layers.over(backdrop);
+    std::fs::write(path, bodysor_core::png_out::encode_rgba_png(w, h, &rgba)).unwrap();
+}
 
 fn main() {
     let out_dir = PathBuf::from(r"Z:\workspace\bodysor\preview");
@@ -12,59 +21,102 @@ fn main() {
     let src = cptn_trainer_menu::system_fonts();
     let fonts = StudioFonts::new(src.as_ref(), 1.0);
 
-    // Dark studio backdrop representing the GTA VI world behind the transparent overlay
-    let backdrop = [20u8, 24, 34, 255];
-
     let mut studio = BodySorStudio::new();
     studio.open = true;
     studio.game_connected = true;
     studio.metaped_ready = true;
     studio.bodyshape_ready = true;
-    studio.live_worn_count = 14;
-    studio.assets_released = 6;
+    studio.pose_morphs_ready = true;
+    studio.state.active_character = CharacterId::Jason;
 
-    // 1. Wardrobe + Preview while browsing ON + active TEMPORARY PREVIEW pill
+    // 01. Overview
+    studio.tab = MainTab::Overview;
+    save_shot(&mut studio, w, h, &fonts, &out_dir.join("01_overview.png"));
+
+    // 02. Wardrobe
+    studio.tab = MainTab::Wardrobe;
+    studio.category_idx = 0;
+    save_shot(&mut studio, w, h, &fonts, &out_dir.join("02_wardrobe.png"));
+
+    // 03. Clothing Store (with Preview while browsing ON + active PREVIEW badge)
     studio.tab = MainTab::Store;
     studio.state.settings.preview_while_browsing = true;
     let items = studio.filtered_items();
-    if let Some(&first_id) = items.get(2) {
-        studio.item_cursor = 2;
+    if let Some(&first_id) = items.get(1) {
+        studio.item_cursor = 1;
         let lbl = studio.catalog.get(first_id).map_or("Item", |i| i.name.as_str()).to_string();
         let _ = studio.preview.on_focus(true, PreviewTarget { items: vec![first_id], label: lbl }, 0);
         let _ = studio.preview.tick(true, 200);
     }
-    let layers = studio.paint(w, h, &fonts);
-    let rgba = layers.over(backdrop);
-    std::fs::write(&out_dir.join("01_wardrobe_preview_mode.png"), bodysor_core::png_out::encode_rgba_png(w, h, &rgba)).unwrap();
-
-    // 2. Body Sliders (36 LIVE) + honestly marked unsupported Face/Height/Fit tabs
+    save_shot(&mut studio, w, h, &fonts, &out_dir.join("03_clothing_store.png"));
     let _ = studio.preview.cancel();
-    studio.tab = MainTab::Body;
-    studio.slider_subtab = SliderSubTab::BodyReal;
-    studio.body_group = 0;
-    studio.body_sliders[0] = 0.45;
-    studio.body_sliders[1] = 0.30;
-    studio.body_sliders[2] = 0.25;
-    studio.body_sliders[3] = 0.60;
-    studio.body_sliders[4] = 0.15;
-    studio.body_sliders[5] = -0.10;
-    studio.cam_preset = CameraPreset::Front;
-    let layers = studio.paint(w, h, &fonts);
-    let rgba = layers.over(backdrop);
-    std::fs::write(&out_dir.join("02_body_sliders.png"), bodysor_core::png_out::encode_rgba_png(w, h, &rgba)).unwrap();
 
-    // 3. Outfits (Pre-made + Custom)
+    // 04. Outfits
     studio.tab = MainTab::Outfits;
     studio.cam_preset = CameraPreset::FullBody;
-    let layers = studio.paint(w, h, &fonts);
-    let rgba = layers.over(backdrop);
-    std::fs::write(&out_dir.join("03_outfits.png"), bodysor_core::png_out::encode_rgba_png(w, h, &rgba)).unwrap();
+    save_shot(&mut studio, w, h, &fonts, &out_dir.join("04_outfits.png"));
 
-    // 4. Settings & Coexistence Diagnostics
+    // 05. Body Customization (real 36 controls)
+    studio.tab = MainTab::Body;
+    studio.slider_subtab = SliderSubTab::Body;
+    studio.body_group = 0;
+    studio.body_sliders_pct[0] = 35.0;
+    studio.body_sliders_pct[1] = 55.0;
+    studio.body_sliders_pct[2] = 20.0;
+    studio.sliders_dirty = true;
+    studio.cam_preset = CameraPreset::Front;
+    save_shot(&mut studio, w, h, &fonts, &out_dir.join("05_body_customization.png"));
+
+    // 05b. Height & Clothes Fit
+    studio.slider_subtab = SliderSubTab::HeightAndFit;
+    studio.height_pct = 112.0;
+    studio.fit_sliders_cm[0] = 2.5;
+    studio.fit_sliders_cm[6] = 3.0;
+    save_shot(&mut studio, w, h, &fonts, &out_dir.join("05b_height_and_fit.png"));
+
+    // 06. Hairstyles
+    studio.tab = MainTab::Hairstyles;
+    studio.category_idx = 0;
+    studio.cam_preset = CameraPreset::FaceCloseUp;
+    save_shot(&mut studio, w, h, &fonts, &out_dir.join("06_hairstyles.png"));
+
+    // 07. Makeup (switch to Lucia)
+    studio.state.active_character = CharacterId::Lucia;
+    studio.tab = MainTab::Makeup;
+    studio.category_idx = 0;
+    save_shot(&mut studio, w, h, &fonts, &out_dir.join("07_makeup.png"));
+
+    // 08. Face & Details (30 real Face morphs)
+    studio.tab = MainTab::FaceDetails;
+    studio.face_subtab = FaceSubTab::Morphs;
+    studio.face_section = 1;
+    studio.face_sliders_pct[4] = 25.0;
+    studio.face_sliders_pct[5] = -15.0;
+    save_shot(&mut studio, w, h, &fonts, &out_dir.join("08_face_and_details.png"));
+
+    // 09. Accessories
+    studio.tab = MainTab::Accessories;
+    studio.category_idx = 0;
+    save_shot(&mut studio, w, h, &fonts, &out_dir.join("09_accessories.png"));
+
+    // 10. Saved Characters
+    studio.tab = MainTab::SavedCharacters;
+    studio.state.save_appearance("Evening Streetwear".into(), 1735600000);
+    save_shot(&mut studio, w, h, &fonts, &out_dir.join("10_saved_characters.png"));
+
+    // 11. Settings
     studio.tab = MainTab::Settings;
-    let layers = studio.paint(w, h, &fonts);
-    let rgba = layers.over(backdrop);
-    std::fs::write(&out_dir.join("04_settings_coexistence.png"), bodysor_core::png_out::encode_rgba_png(w, h, &rgba)).unwrap();
+    save_shot(&mut studio, w, h, &fonts, &out_dir.join("11_settings.png"));
 
-    println!("Rendered 4 real Windows GDI antialiased PNG previews!");
+    // 12. Management (Unlocked)
+    studio.tab = MainTab::Admin;
+    admin::unlock(&mut studio.state, 1735600001);
+    save_shot(&mut studio, w, h, &fonts, &out_dir.join("12_management.png"));
+
+    // 13. 1440p scaling check
+    let fonts_1440 = StudioFonts::new(src.as_ref(), 2560.0 / 1920.0);
+    studio.tab = MainTab::Store;
+    save_shot(&mut studio, 2560, 1440, &fonts_1440, &out_dir.join("13_scaling_1440p.png"));
+
+    println!("Rendered 14 real Windows GDI antialiased PNG previews!");
 }

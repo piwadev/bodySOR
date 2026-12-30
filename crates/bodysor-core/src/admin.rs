@@ -27,6 +27,32 @@ fn log_action(state: &mut BodySorState, ts: u64, action: &str, target: String, d
     }
 }
 
+pub fn unlock_with_pin(state: &mut BodySorState, entered: &str, ts: u64) -> Result<(), AdminError> {
+    if let Some(ref pin) = state.admin.pin {
+        if entered.trim() != pin.as_str() {
+            log_action(state, ts, "ADMIN_UNLOCK_DENIED", "panel".into(), "Incorrect PIN entered".into());
+            return Err(AdminError::InvalidInput("Incorrect PIN"));
+        }
+    }
+    unlock(state, ts);
+    Ok(())
+}
+
+pub fn set_pin(state: &mut BodySorState, new_pin: &str, ts: u64) -> Result<(), AdminError> {
+    require_unlocked(state)?;
+    let trimmed = new_pin.trim();
+    if trimmed.is_empty() {
+        state.admin.pin = None;
+        log_action(state, ts, "ADMIN_PIN_CLEARED", "panel".into(), "Cleared local admin PIN (toggle mode)".into());
+    } else if trimmed.len() < 4 || trimmed.len() > 16 {
+        return Err(AdminError::InvalidInput("PIN must be 4-16 characters"));
+    } else {
+        state.admin.pin = Some(trimmed.to_string());
+        log_action(state, ts, "ADMIN_PIN_SET", "panel".into(), "Updated local admin PIN".into());
+    }
+    Ok(())
+}
+
 pub fn unlock(state: &mut BodySorState, ts: u64) {
     if !state.admin.unlocked {
         state.admin.unlocked = true;

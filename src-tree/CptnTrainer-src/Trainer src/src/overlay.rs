@@ -499,9 +499,8 @@ pub fn run() {
         hooks::install();
         knobs::provide_screenshots();
         knobs::provide_uninject();
-        recorder::start_service();
         started();
-        cptn_trainer_menu::start();
+        cptn_trainer_menu::game_side_start();
         let mut overlay = Overlay {
             menu,
             mods,
@@ -764,20 +763,9 @@ pub fn run() {
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOSENDCHANGING,
                     );
                 }
-                // The mods' and HUD drawing, on its own origin.
-                let mut mods_now = false;
-                if work & knobs::LUA_DRAW != 0
-                    && let Some(frame) = cptn_trainer_menu::overlay::frame()
-                {
-                    let at = match frame.origin {
-                        Some((x, y)) => (view.0 + x, view.1 + y),
-                        None => (view.0, view.1),
-                    };
-                    overlay.mods.present(&frame.layers, frame.version, at);
-                    mods_now = true;
-                } else {
-                    overlay.mods.hide();
-                }
+                // bodySOR standalone: never draw viseSOR's HUD, ESP, or Lua overlays.
+                let mods_now = false;
+                overlay.mods.hide();
                 // Z-order, kept like fixed indexes: the menu on top of the
                 // panels' surface — the mods' window right under the menu's.
                 // Checked, not forced: `GW_HWNDPREV` answers the window above
@@ -920,6 +908,7 @@ pub fn run() {
         log("uninject: trainer threads stopped, title call handled");
         recorder::stop();
         log("uninject: recorder stopped, any recording saved");
+        cptn_trainer_menu::bodysor_shutdown();
         let slots_clean = hooks::uninstall();
         log("uninject: input hooks restored");
         // The input detours' quiescence, like the game hooks' inside

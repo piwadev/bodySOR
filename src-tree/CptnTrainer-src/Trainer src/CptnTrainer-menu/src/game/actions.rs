@@ -18332,22 +18332,9 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
     /// # Safety
     /// From a job posted to a script thread.
     unsafe fn script_side(&self, frame: u64) {
-        // The script thread times its jobs: not timed again here.
-        // SAFETY: forwarded from this function's contract.
-        unsafe { self.sandbox_tick(frame) };
-        // Explosive and incendiary rounds: every frame, as a shot shows
-        // on its own frame only.
-        let rounds = FLAGS_ON
-            .try_lock()
-            .map(|on| (on.contains("weapons.explosive_ammo"), on.contains("weapons.fire_ammo")))
-            .unwrap_or_default();
-        if rounds.0 || rounds.1 {
-            // SAFETY: as above.
-            unsafe { self.shot_rounds_tick(frame, rounds.0, rounds.1) };
-        }
-        // SAFETY: as above.
+        // bodySOR standalone: run ONLY body-shaping and bodySOR's wardrobe/morph/camera bridge.
+        // Never run viseSOR's sandbox, weapons, or other trainer background features.
         unsafe { self.bodyshape_tick(frame) };
-        // bodySOR: execute queued wardrobe, preview, body-slider, and camera commands on GTA VI's script thread.
         {
             let ped_ref = unsafe { self.native(PLAYER_PED_ID, &[]) }
                 .map(|r| [r[0], r[1]])
@@ -18370,10 +18357,15 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                         };
                         let mut sh = SHAPE.lock().unwrap_or_else(|e| e.into_inner());
                         match slider_cmd {
-                            Some((idx, val)) if idx < 36 => {
+                            super::bodysor_bridge::BodySliderOp::SetOne(idx, val) if idx < 36 => {
                                 sh.ctl[slot][idx] = val.clamp(super::bodyshape::CTL_MIN, super::bodyshape::CTL_MAX);
                             }
-                            None => {
+                            super::bodysor_bridge::BodySliderOp::SetAll(vals) => {
+                                for (dst, src) in sh.ctl[slot].iter_mut().zip(vals.iter()) {
+                                    *dst = src.clamp(super::bodyshape::CTL_MIN, super::bodyshape::CTL_MAX);
+                                }
+                            }
+                            super::bodysor_bridge::BodySliderOp::ResetAll => {
                                 sh.ctl[slot] = [0.0; 36];
                             }
                             _ => {}

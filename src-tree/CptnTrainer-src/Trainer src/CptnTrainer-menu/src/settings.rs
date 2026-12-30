@@ -46,63 +46,32 @@ use toml::Table;
 /// migrates — the player's real settings.
 #[cfg(not(test))]
 pub fn dir() -> PathBuf {
-    static MIGRATED: std::sync::Once = std::sync::Once::new();
     let primary = std::env::var_os("LOCALAPPDATA")
         .map(|d| PathBuf::from(d).join("bodySOR"))
         .unwrap_or_else(|| std::env::temp_dir().join("bodySOR-actions"));
-    MIGRATED.call_once(|| {
-        if let Some(legacy) = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("victory").join("CptnTrainer")) {
-            if legacy.is_dir() {
-                let _ = std::fs::create_dir_all(&primary);
-                for (old_name, new_name) in [
-                    ("bodySOR-Setting.toml", "bodySOR-Setting.toml"),
-                    ("viseSOR-Setting.txt", "viseSOR-Setting.txt"),
-                    ("viseSOR-Setting.txt.bak", "viseSOR-Setting.txt.bak"),
-                    ("viseSOR.log", "viseSOR.log"),
-                ] {
-                    let src = legacy.join(old_name);
-                    let dst = primary.join(new_name);
-                    if src.is_file() && !dst.exists() {
-                        let _ = std::fs::copy(&src, &dst);
-                    }
-                }
-                let old_reports = legacy.join("reports");
-                let new_reports = primary.join("reports");
-                if old_reports.is_dir() {
-                    let _ = std::fs::create_dir_all(&new_reports);
-                    if let Ok(rd) = std::fs::read_dir(&old_reports) {
-                        for e in rd.flatten() {
-                            let to = new_reports.join(e.file_name());
-                            if !to.exists() { let _ = std::fs::copy(e.path(), to); }
-                        }
-                    }
-                }
-            }
-        }
-    });
+    let _ = std::fs::create_dir_all(&primary);
     primary
 }
 
 #[cfg(test)]
 pub fn dir() -> PathBuf {
     let id = std::thread::current().id();
-    std::env::temp_dir().join(format!("viseSOR-test-settings-{id:?}"))
+    std::env::temp_dir().join(format!("bodySOR-test-settings-{id:?}"))
 }
 
-/// `CptnTrainer-Setting.toml` inside [`dir`] — the structured settings.
+/// `bodySOR-Setting.toml` inside [`dir`].
 pub fn settings_file() -> PathBuf {
     dir().join("bodySOR-Setting.toml")
 }
 
-/// `CptnTrainer-Setting.txt` inside [`dir`] — the retired flat format,
-/// read once for the migration and renamed `.bak`.
+/// Legacy flat settings filename (unused in bodySOR standalone).
 fn legacy_file() -> PathBuf {
-    dir().join("viseSOR-Setting.txt")
+    dir().join("bodySOR-Setting.txt")
 }
 
-/// `CptnTrainer.log` inside [`dir`].
+/// `bodySOR.log` inside [`dir`].
 pub fn log_file() -> PathBuf {
-    dir().join("viseSOR.log")
+    dir().join("bodySOR.log")
 }
 
 /// Whether the trainer writes its log at all (the Logs toggle; on until

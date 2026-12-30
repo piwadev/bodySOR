@@ -200,6 +200,7 @@ pub struct AdminLogEntry {
 #[derive(Debug, Clone, Default)]
 pub struct AdminState {
     pub unlocked: bool,
+    pub pin: Option<String>,
     pub item_overrides: BTreeMap<u32, ItemOverride>,
     pub custom_outfits: Vec<PreMadeOutfit>,
     pub slider_limits: SliderLimits,
@@ -377,7 +378,7 @@ impl BodySorState {
     }
 
     pub fn set_fit_slider(&mut self, key: &str, cm: f32) {
-        let clamped = cm.clamp(-6.0, 12.0);
+        let clamped = cm.clamp(-6.0, 10.0);
         let prof = self.active_profile_mut();
         if clamped.abs() < 0.01 {
             prof.fit_sliders.remove(key);
@@ -398,6 +399,36 @@ impl BodySorState {
         let prof = self.active_profile_mut();
         if let Some(snap) = prof.saved_appearances.iter().find(|s| s.id == snap_id).cloned() {
             prof.restore_snapshot(&snap);
+            return true;
+        }
+        false
+    }
+
+    pub fn delete_appearance(&mut self, snap_id: &str) -> bool {
+        let prof = self.active_profile_mut();
+        let before = prof.saved_appearances.len();
+        prof.saved_appearances.retain(|s| s.id != snap_id);
+        prof.saved_appearances.len() < before
+    }
+
+    pub fn duplicate_custom_outfit(&mut self, outfit_id: &str, ts: u64) -> Option<String> {
+        let prof = self.active_profile_mut();
+        let orig = prof.custom_outfits.iter().find(|o| o.id == outfit_id)?.clone();
+        let id = format!("custom_{}_{}", prof.custom_outfits.len() + 1, ts);
+        prof.custom_outfits.push(CustomOutfit {
+            id: id.clone(),
+            name: format!("{} (Copy)", orig.name),
+            items: orig.items,
+            created_ts: ts,
+        });
+        Some(id)
+    }
+
+    pub fn update_custom_outfit(&mut self, outfit_id: &str) -> bool {
+        let prof = self.active_profile_mut();
+        let items = prof.all_worn_items();
+        if let Some(o) = prof.custom_outfits.iter_mut().find(|o| o.id == outfit_id) {
+            o.items = items;
             return true;
         }
         false

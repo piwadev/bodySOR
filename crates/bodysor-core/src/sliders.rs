@@ -195,12 +195,14 @@ pub struct FitControl {
 }
 
 pub const FIT_CONTROLS: &[FitControl] = &[
-    FitControl { key: "chest", label: "Chest Fit", desc: "Loosen or tighten around the chest.", min_cm: -6.0, max_cm: 12.0 },
-    FitControl { key: "belly", label: "Belly Fit", desc: "Around the stomach and waist.", min_cm: -6.0, max_cm: 12.0 },
-    FitControl { key: "hips", label: "Hips Fit", desc: "Around the hips and seat.", min_cm: -6.0, max_cm: 12.0 },
-    FitControl { key: "legs", label: "Legs Fit", desc: "Around thighs and knees.", min_cm: -6.0, max_cm: 12.0 },
-    FitControl { key: "shoulders", label: "Shoulders Fit", desc: "Around shoulders and neck.", min_cm: -6.0, max_cm: 12.0 },
-    FitControl { key: "bust", label: "Bust Fit", desc: "Bra or top bust fit.", min_cm: -6.0, max_cm: 12.0 },
+    FitControl { key: "chest", label: "Chest Fit", desc: "Loosen or tighten clothes around the chest.", min_cm: -6.0, max_cm: 10.0 },
+    FitControl { key: "waist", label: "Waist Fit", desc: "Loosen or tighten clothes around the waist and stomach.", min_cm: -6.0, max_cm: 10.0 },
+    FitControl { key: "hips", label: "Hips Fit", desc: "Loosen or tighten clothes around the hips and seat.", min_cm: -6.0, max_cm: 10.0 },
+    FitControl { key: "legs", label: "Legs Fit", desc: "Loosen or tighten clothes around thighs and knees.", min_cm: -6.0, max_cm: 10.0 },
+    FitControl { key: "shoulders", label: "Shoulders Fit", desc: "Loosen or tighten clothes around shoulders and neck.", min_cm: -6.0, max_cm: 10.0 },
+    FitControl { key: "bust", label: "Bust Fit", desc: "Adjust bra or top bust fit.", min_cm: -6.0, max_cm: 10.0 },
+    FitControl { key: "shoulder_w", label: "Shoulder Width", desc: "Widen both shoulders together with worn clothing.", min_cm: 0.0, max_cm: 10.0 },
+    FitControl { key: "arm_len", label: "Arm Length", desc: "Lengthen arms together with worn sleeves.", min_cm: 0.0, max_cm: 10.0 },
 ];
 
 pub fn bone_tag(name: &str) -> u16 {
@@ -213,3 +215,63 @@ pub fn bone_tag(name: &str) -> u16 {
     }
     ((h % 0xFE8F) + 0x170) as u16
 }
+
+#[derive(Debug, Clone, Copy)]
+pub struct BodyPreset {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub values: &'static [(&'static str, f32)],
+}
+
+pub const BODY_PRESETS: &[BodyPreset] = &[
+    BodyPreset {
+        name: "Default",
+        description: "Natural character proportions (all body morphs at 0%).",
+        values: &[],
+    },
+    BodyPreset {
+        name: "Athletic",
+        description: "Toned muscle across chest, core, shoulders, and legs.",
+        values: &[
+            ("chest_muscle", 45.0), ("belly_muscle", 40.0), ("belly_fat", -25.0),
+            ("biceps_muscle", 45.0), ("forearm_muscle", 35.0), ("thigh_muscle", 45.0),
+            ("calf_muscle", 35.0), ("upper_back_muscle", 40.0), ("shoulder_muscle", 40.0),
+        ],
+    },
+    BodyPreset {
+        name: "Heavy Lifter",
+        description: "Broad upper body, high muscle mass, thick arms and thighs.",
+        values: &[
+            ("chest_muscle", 95.0), ("chest_fat", 20.0), ("belly_muscle", 60.0),
+            ("biceps_muscle", 100.0), ("forearm_muscle", 80.0), ("shoulder_muscle", 90.0),
+            ("upper_back_muscle", 85.0), ("thigh_muscle", 85.0), ("calf_muscle", 70.0),
+            ("neck_muscle", 60.0),
+        ],
+    },
+    BodyPreset {
+        name: "Lean & Slim",
+        description: "Reduced body fat with light athletic definition.",
+        values: &[
+            ("chest_fat", -40.0), ("belly_fat", -55.0), ("love_handles", -50.0),
+            ("hip_fat", -35.0), ("thigh_fat", -35.0), ("biceps_fat", -30.0),
+            ("belly_muscle", 25.0),
+        ],
+    },
+    BodyPreset {
+        name: "Curvy",
+        description: "Fuller chest, hips, and glutes with a tapered waist.",
+        values: &[
+            ("breast_size", 55.0), ("hip_width", 55.0), ("hip_fat", 35.0),
+            ("butt_size", 60.0), ("thigh_fat", 25.0), ("belly_fat", -25.0),
+        ],
+    },
+    BodyPreset {
+        name: "Heavy Set",
+        description: "Fuller overall frame across torso, hips, and limbs.",
+        values: &[
+            ("chest_fat", 65.0), ("belly_fat", 85.0), ("belly_round", 65.0),
+            ("love_handles", 75.0), ("hip_fat", 60.0), ("thigh_fat", 55.0),
+            ("biceps_fat", 45.0),
+        ],
+    },
+];

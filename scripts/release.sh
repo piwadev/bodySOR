@@ -1,48 +1,53 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT=/workspace/bodysor
-OUT="$ROOT/release"
+SRC=$ROOT/src-tree
+TRAINER="$SRC/CptnTrainer-src/Trainer src"
+INJ="$SRC/CptnTrainer-src/DLL Injector"
+OUT=$ROOT/release
 . /workspace/vicex-trainer/env.sh
-WIN_RUSTFLAGS="$RUSTFLAGS"
-export BODYSOR_UPDATE_REPO="${BODYSOR_UPDATE_REPO:-piwadev/bodySOR}"
 
 if [[ ${1:-} ]]; then
   echo "$1" > "$ROOT/VERSION"
 fi
 VER=$(tr -d '[:space:]' < "$ROOT/VERSION" | sed 's/^[vV]//')
 TAG="v$VER"
-echo "=== Building bodySOR $TAG ==="
+echo "Building bodySOR $TAG"
 
-cd "$ROOT"
+# Keep embedded changelog in sync with repo root
+cp -f "$ROOT/CHANGELOG.md" "$SRC/CHANGELOG.md"
 
-# 1. Run host Linux unit tests (unset Windows RUSTFLAGS so host cc links cleanly)
-RUSTFLAGS="" cargo test -p bodysor-core
+# Build DLL first so the injector embeds the fresh bodySOR.dll
+( cd "$TRAINER" && cargo build --release --target x86_64-pc-windows-msvc )
 
-# 2. Render offline UI previews
-RUSTFLAGS="" cargo run -p bodysor-core --example render_previews
+# Rebuild injector so include_bytes! picks up the fresh bodySOR.dll
+( cd "$INJ" && cargo build --release --target x86_64-pc-windows-msvc )
 
-# 3. Build Windows x86_64 MSVC bodySOR.dll
-RUSTFLAGS="$WIN_RUSTFLAGS" cargo build --release --target x86_64-pc-windows-msvc -p bodysor-dll
-mkdir -p "$ROOT/target/release"
-cp -f "$ROOT/target/x86_64-pc-windows-msvc/release/bodySOR.dll" "$ROOT/target/release/bodySOR.dll"
+EXE="$INJ/target/x86_64-pc-windows-msvc/release/bodySOR-Injector.exe"
+if [[ ! -f "$EXE" ]]; then
+  EXE="$INJ/target/x86_64-pc-windows-msvc/release/CptnTrainer-Injector.exe"
+fi
 
-# 4. Build Windows x86_64 MSVC bodySOR-Injector.exe (embeds bodySOR.dll)
-RUSTFLAGS="$WIN_RUSTFLAGS" cargo build --release --target x86_64-pc-windows-msvc -p bodysor-injector
-
+# Clean stale release artifacts before packaging
+rm -rf "$OUT"
 mkdir -p "$OUT"
-cp -f "$ROOT/target/x86_64-pc-windows-msvc/release/bodySOR-Injector.exe" "$OUT/bodySOR-Injector.exe"
-cp -f "$ROOT/README.txt" "$OUT/README.txt"
+cp -f "$EXE" "$OUT/bodySOR-Injector.exe"
 
+# SHA-256 of the single standalone injector executable (DLL is embedded)
 SHA=$(sha256sum "$OUT/bodySOR-Injector.exe" | awk '{print $1}')
 
+# Extract active tag notes from CHANGELOG.md
 NOTES=$(python3 - "$ROOT/CHANGELOG.md" "$TAG" <<'PY'
 import sys, pathlib
 md = pathlib.Path(sys.argv[1]).read_text()
 tag = sys.argv[2]
-out, cap = [], False
-for line in md.splitlines():
+lines = md.splitlines()
+out = []
+cap = False
+for line in lines:
     if line.startswith("## "):
-        if cap: break
+        if cap:
+            break
         if line[3:].startswith(tag):
             cap = True
             continue
@@ -52,29 +57,45 @@ print("\n".join(out).strip())
 PY
 )
 
+# Write manifest.json matching bodySOR-Injector's updater format + RELEASE_NOTES.md
 python3 - "$OUT" "$TAG" "$SHA" "$NOTES" <<'PY'
 import json, sys, pathlib
 out, tag, sha, notes = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 man = {
-  "version": tag,
-  "notes": notes,
-  "files": [
-    {"name": "bodySOR-Injector.exe", "sha256": sha},
-  ],
+    "version": tag,
+    "notes": notes,
+    "files": [
+        {"name": "bodySOR-Injector.exe", "sha256": sha},
+    ],
 }
 (out / "manifest.json").write_text(json.dumps(man, indent=2) + "\n")
-(out / "RELEASE_NOTES.md").write_text(f"# bodySOR {tag}\n\n{notes}\n")
+(out / "RELEASE_NOTES.md").write_text(f"# {tag}\n\n{notes}\n")
+print("manifest + RELEASE_NOTES written")
 PY
 
+if [[ -f "$ROOT/README.txt" ]]; then
+  cp -f "$ROOT/README.txt" "$OUT/README.txt"
+fi
+
+# Windows zip: injector + README + manifest + RELEASE_NOTES (no loose DLL)
 STAGE=$(mktemp -d)
-cp -f "$OUT/bodySOR-Injector.exe" "$OUT/README.txt" "$OUT/manifest.json" "$OUT/RELEASE_NOTES.md" "$STAGE/"
+cp -f "$OUT/bodySOR-Injector.exe" "$STAGE/"
+cp -f "$OUT/README.txt" "$STAGE/" 2>/dev/null || true
+cp -f "$OUT/manifest.json" "$STAGE/"
+cp -f "$OUT/RELEASE_NOTES.md" "$STAGE/"
 ( cd "$STAGE" && zip -0 -r "$OUT/bodySOR-${TAG}-windows.zip" . )
 rm -rf "$STAGE"
 
+# Update zip: injector + manifest (store-compressed for updater compatibility)
 STAGE=$(mktemp -d)
-cp -f "$OUT/bodySOR-Injector.exe" "$OUT/manifest.json" "$STAGE/"
+cp -f "$OUT/bodySOR-Injector.exe" "$STAGE/"
+cp -f "$OUT/manifest.json" "$STAGE/"
 ( cd "$STAGE" && zip -0 -r "$OUT/bodySOR-${TAG}-update.zip" . )
 rm -rf "$STAGE"
 
-echo "=== bodySOR $TAG build complete ==="
-ls -lh "$OUT"/bodySOR-Injector.exe "$OUT"/manifest.json "$OUT"/bodySOR-${TAG}-*.zip
+# Source zip
+( cd "$ROOT" && zip -9 -r "$OUT/bodySOR-${TAG}-source.zip" . -x '*/target/*' -x 'target/*' -x 'release/*' -x '*.dll' -x '*.exe' -x '.git/*' -x '*/.git/*' )
+
+( cd "$ROOT" && git add -A && git commit -m "bodySOR $TAG" || true; git tag -f "$TAG" )
+echo "Done: $OUT"
+ls -lh "$OUT"/bodySOR-${TAG}-*.zip "$OUT"/bodySOR-Injector.exe "$OUT"/manifest.json

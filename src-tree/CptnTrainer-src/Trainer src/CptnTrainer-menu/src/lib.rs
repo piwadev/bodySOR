@@ -110,6 +110,11 @@ static BODYSOR_FONTS: std::sync::Mutex<Option<(u32, bodysor_ui::StudioFonts)>> =
 #[cfg(windows)]
 static BODYSOR_PADS: std::sync::Mutex<Option<poll::Pads>> = std::sync::Mutex::new(None);
 
+pub fn bodysor_shutdown() {
+    #[cfg(windows)]
+    game::pose_morphs::shutdown();
+}
+
 pub fn is_open() -> bool {
     knobs::bodysor_open()
 }

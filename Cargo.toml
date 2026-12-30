@@ -1,8 +1,6 @@
 [workspace]
 members = [
     "crates/bodysor-core",
-    "crates/bodysor-dll",
-    "crates/bodysor-injector",
 ]
 resolver = "2"
 

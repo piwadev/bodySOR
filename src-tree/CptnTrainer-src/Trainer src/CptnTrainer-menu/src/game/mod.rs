@@ -39,6 +39,7 @@ mod actions;
 pub(crate) mod bodysor_bridge;
 pub(crate) mod bodyshape;
 pub(crate) mod camera;
+pub(crate) mod pose_morphs;
 mod crashtrap;
 mod mem;
 mod metaped;

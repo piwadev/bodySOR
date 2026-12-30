@@ -84,7 +84,32 @@ pub fn purchase_item(
     })
 }
 
+/// Computes the effective purchase price of a pre-made outfit, prorated for items
+/// the player already owns so they are never charged twice for owned pieces.
+pub fn outfit_effective_price(state: &BodySorState, catalog: &Catalog, outfit_id: &str) -> u64 {
+    if state.settings.free_mode {
+        return 0;
+    }
+    let Some(outfit) = catalog.outfit_by_id(outfit_id) else {
+        return 0;
+    };
+    if outfit.items.is_empty() {
+        return outfit.price as u64;
+    }
+    let total = outfit.items.len() as u64;
+    let unowned = outfit
+        .items
+        .iter()
+        .filter(|id| !state.owned_items.contains(id))
+        .count() as u64;
+    if unowned == 0 {
+        return 0;
+    }
+    ((outfit.price as u64) * unowned + total - 1) / total
+}
+
 /// Authoritatively purchase a pre-made outfit and unlock all its constituent items.
+/// Applies partial-ownership pricing automatically.
 pub fn purchase_outfit(
     state: &mut BodySorState,
     catalog: &Catalog,
@@ -100,11 +125,7 @@ pub fn purchase_outfit(
         return Err(PurchaseError::OutfitAlreadyOwned);
     }
 
-    let price = if state.settings.free_mode {
-        0
-    } else {
-        outfit.price as u64
-    };
+    let price = outfit_effective_price(state, catalog, outfit_id);
 
     if state.wallet_balance < price {
         return Err(PurchaseError::InsufficientFunds {

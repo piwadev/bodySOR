@@ -194,6 +194,9 @@ pub fn serialize_state(state: &BodySorState) -> String {
 
     let mut adm = toml::map::Map::new();
     adm.insert("next_log_seq".into(), Value::Integer(state.admin.next_log_seq as i64));
+    if let Some(ref pin) = state.admin.pin {
+        adm.insert("pin".into(), Value::String(pin.clone()));
+    }
     let mut lim = toml::map::Map::new();
     lim.insert("body_min_pct".into(), Value::Float(state.admin.slider_limits.body_min_pct as f64));
     lim.insert("body_max_pct".into(), Value::Float(state.admin.slider_limits.body_max_pct as f64));
@@ -380,6 +383,9 @@ pub fn deserialize_state(raw: &str, catalog: &mut Catalog) -> Result<BodySorStat
     }
 
     if let Some(adm) = tbl.get("admin").and_then(Value::as_table) {
+        if let Some(p) = adm.get("pin").and_then(Value::as_str) {
+            if !p.is_empty() { state.admin.pin = Some(p.to_string()); }
+        }
         if let Some(s) = adm.get("next_log_seq").and_then(Value::as_integer) {
             state.admin.next_log_seq = s.max(0) as u64;
         }
@@ -456,6 +462,12 @@ pub struct MigrationReport {
 
 /// Import saved bodyshape data from viseSOR settings.toml (supports both nested
 /// [bodyshape.jason.controls] and legacy flat bodyctl_j_* / bodybase_j_* keys).
+fn scale_visesor_control(v: f64) -> f32 {
+    // viseSOR stores raw control deltas in -0.5..=1.5; bodySOR stores percentages (-100..=150).
+    let pct = if v.abs() <= 2.0 { v * 100.0 } else { v };
+    (pct as f32).clamp(-100.0, 150.0)
+}
+
 pub fn migrate_visesor_toml(raw_toml: &str, state: &mut BodySorState) -> Result<MigrationReport, String> {
     let tbl: toml::Table = raw_toml.parse().map_err(|e: toml::de::Error| e.to_string())?;
     let mut rep = MigrationReport::default();
@@ -470,7 +482,7 @@ pub fn migrate_visesor_toml(raw_toml: &str, state: &mut BodySorState) -> Result<
                     for (k, v) in ctls {
                         if valid_keys.contains(k.as_str()) {
                             if let Some(f) = v.as_float().or_else(|| v.as_integer().map(|i| i as f64)) {
-                                prof.body_sliders.insert(k.clone(), (f as f32).clamp(-100.0, 150.0));
+                                prof.body_sliders.insert(k.clone(), scale_visesor_control(f));
                                 if who_key == "jason" { rep.jason_controls += 1; } else { rep.lucia_controls += 1; }
                             }
                         }
@@ -493,12 +505,12 @@ pub fn migrate_visesor_toml(raw_toml: &str, state: &mut BodySorState) -> Result<
         let Some(f) = f else { continue };
         if let Some(rest) = k.strip_prefix("bodyctl_j_") {
             if valid_keys.contains(rest) {
-                state.profile_mut(&CharacterId::Jason).body_sliders.insert(rest.to_string(), (f as f32).clamp(-100.0, 150.0));
+                state.profile_mut(&CharacterId::Jason).body_sliders.insert(rest.to_string(), scale_visesor_control(f));
                 rep.jason_controls += 1;
             }
         } else if let Some(rest) = k.strip_prefix("bodyctl_l_") {
             if valid_keys.contains(rest) {
-                state.profile_mut(&CharacterId::Lucia).body_sliders.insert(rest.to_string(), (f as f32).clamp(-100.0, 150.0));
+                state.profile_mut(&CharacterId::Lucia).body_sliders.insert(rest.to_string(), scale_visesor_control(f));
                 rep.lucia_controls += 1;
             }
         } else if let Some(rest) = k.strip_prefix("bodybase_j_") {
@@ -523,8 +535,9 @@ pub fn try_auto_migrate_visesor(state: &mut BodySorState) -> Option<MigrationRep
     }
     let local = std::env::var("LOCALAPPDATA").ok()?;
     let candidates = [
+        PathBuf::from(&local).join("viseSOR").join("viseSOR-Setting.toml"),
+        PathBuf::from(&local).join("victory").join("CptnTrainer").join("viseSOR-Setting.toml"),
         PathBuf::from(&local).join("viseSOR").join("settings.toml"),
-        PathBuf::from(&local).join("CptnTrainer").join("settings.toml"),
     ];
     for p in candidates {
         if let Ok(raw) = fs::read_to_string(&p) {

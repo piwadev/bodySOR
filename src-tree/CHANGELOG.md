@@ -1,13 +1,19 @@
 # bodySOR Changelog
 
 ## v0.01
-- Initial standalone release of **bodySOR** for GTA VI (1.0.2.1).
-- Built on viseSOR's proven runtime (game image discovery, native invoker, chained script-thread hook, layered overlay, full input blocking).
-- **Clothing, Hair & Accessories Wardrobe**: 6,312 catalog items across 43 categories plus 8 pre-made outfits and unlimited custom outfits, using real MetaPed streaming, `BuildItemKey`, `WEAR_NATIVE`, `TAKE_OFF_NATIVE`, `RemoveMetaPedItem`, and `ReleaseMetaPedAsset` asset cleanup on the script thread.
-- **Preview while browsing**: toggleable (persisted), debounced live preview on hover/navigation; requires a second click/confirm to wear or buy, restores the previous worn look on cancel/close without leaking streamed assets, and never charges or commits if applying fails in-game.
-- **Body Shape (36 controls)**: all 36 proven GTA VI body-shaping controls across 6 groups (Upper Body, Torso, Arms, Lower Body, Proportions, Build) with automatic Jason/Lucia detection and non-destructive migration of existing viseSOR body slider settings.
-- **Scripted Preview Camera**: Front, Side, Back, Full Body, and Face Close-Up presets plus yaw rotation and zoom using GTA VI `CAM::*` natives, cleanly restored on close.
-- **Economy & Profiles**: Wallet / Free Mode toggle, duplicate-purchase protection, per-character profiles, saved character looks, atomic TOML persistence with rolling backups, and Admin unlock.
-- **Input & UI**: Dark charcoal & crimson red studio panel with antialiased proportional fonts; full mouse (hover, click, wheel, slider drag), keyboard (navigation, live search/name typing, hotkey rebinding; default `F3`), and controller (XInput/GameInput) input, gated to game focus and blocking game input while open.
-- **Coexistence with viseSOR v0.08+**: unique DLL (`bodySOR.dll`), mutex (`Local\bodySOR-running-{pid}`), overlay class (`bodySOROverlay`), data folder (`%LOCALAPPDATA%\bodySOR`), hotkeys (`F3` / `Ctrl+Shift+F9`), serialized `PLAYER_PED_ID` hook chaining (`Local\SOR-scriptthread-hook-{pid}`), and safe IAT slot chaining in either load order.
-- **Standalone Win32 Loader & Auto-Updater**: `bodySOR-Injector.exe` with embedded `bodySOR.dll`, process picker, mods-folder install, log viewer, and WinHTTP GitHub Releases auto-updater (`piwadev/bodySOR`).
+
+### Added
+- Standalone single-player character appearance studio for GTA VI with a dark charcoal and crimson red interface.
+- Eleven appearance sections: Overview, Wardrobe, Clothing Store, Outfits, Body Customization, Hairstyles, Makeup for Lucia, Face and Details, Accessories, Saved Characters, and Settings.
+- Local Management page with optional user-set PIN or local toggle, item pricing and visibility controls, item and outfit grants, slider limits, character reset, and an audit log.
+- Personal wardrobe and clothing store covering more than 6,300 catalog items across clothing, headwear, eyewear, masks, jewelry, hairstyles, hair colors, makeup, facial hair, and tattoos.
+- Preview while browsing option that shows items on your character immediately while scrolling, requires one more click to wear or buy, and restores your previous look if you cancel or close the menu.
+- Purchase confirmation prompts, duplicate-purchase protection, and prorated pricing on pre-made outfits when you already own some of their pieces.
+- Custom outfit creator with save, equip, update, duplicate, rename, and delete actions, plus a quick toggle to hide or restore your outer outfit while keeping base body layers intact.
+- Live body customization with 36 body shape sliders across six groups, character height from 100% to 125%, 8 clothes fit sliders, 30 facial bone sliders, body presets, and save or cancel controls.
+- Preview camera with Full Body, Front, Side, Back, and Face views, rotation, and zoom framed beside the studio panel.
+- Automatic loading of saved appearances when entering the game or switching between Jason and Lucia, with safe saves and rolling backups.
+- Automatic import of saved Jason and Lucia body shape sliders from viseSOR.
+- Full mouse, keyboard, text entry, hotkey rebinding (default F3), and controller support, scaling cleanly at 1080p and 1440p.
+- Diagnostic report shortcut (Ctrl+Shift+F9) that saves a sanitized log of dressing, slider, and camera steps.
+- Standalone Windows loader and updater that works alongside viseSOR v0.08 in either load order.

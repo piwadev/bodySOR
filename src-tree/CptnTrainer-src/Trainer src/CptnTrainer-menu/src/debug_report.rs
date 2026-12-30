@@ -320,6 +320,92 @@ pub fn save_report(snap: &Snapshot) -> Result<PathBuf, String> {
     Ok(file)
 }
 
+
+pub struct BodySorReportSnapshot {
+    pub active_tab: String,
+    pub character: String,
+    pub preview_while_browsing: bool,
+    pub free_mode: bool,
+    pub camera_summary: String,
+    pub runtime_summary: String,
+    pub diag_lines: Vec<String>,
+    pub scale: f32,
+}
+
+/// Writes a sanitized bodySOR diagnostic report (Ctrl+Shift+F9) with every
+/// recorded dressing, slider, and camera step and failure reason.
+pub fn save_bodysor_report(snap: &BodySorReportSnapshot) -> Result<PathBuf, String> {
+    let (secs, _) = utc_now();
+    let dir = report_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create report dir: {e}"))?;
+    let file = dir.join(format!("bodySOR-debug-{}.txt", format_utc_stamp(secs)));
+
+    let log_path = crate::settings::log_file();
+    let log_tail = tail_file(&log_path, MAX_LOG_TAIL).unwrap_or_default();
+    let game_build = extract_game_build(&log_tail);
+
+    let mut body = String::with_capacity(16 * 1024);
+    body.push_str("================================================================\n");
+    body.push_str(&format!("bodySOR Debug Report — v0.01 (build {BUILD_ID})\n"));
+    body.push_str(&format!("Generated: {}\n", format_utc_datetime(secs)));
+    body.push_str(&format!("Game build: {game_build}\n"));
+    body.push_str("================================================================\n\n");
+
+    body.push_str("## Studio State\n");
+    body.push_str(&format!("Active tab: {}\n", snap.active_tab));
+    body.push_str(&format!("Character: {}\n", snap.character));
+    body.push_str(&format!(
+        "Preview while browsing: {} | Free mode: {} | Scale: {:.2}\n",
+        snap.preview_while_browsing, snap.free_mode, snap.scale
+    ));
+    body.push_str(&format!("Camera: {}\n", snap.camera_summary));
+    body.push_str(&format!("Runtime: {}\n\n", snap.runtime_summary));
+
+    body.push_str("## Dressing, Slider & Camera Steps\n");
+    if snap.diag_lines.is_empty() {
+        body.push_str("(no runtime steps recorded yet)\n");
+    } else {
+        for line in &snap.diag_lines {
+            body.push_str(&sanitize(line));
+            body.push('\n');
+        }
+    }
+    body.push('\n');
+
+    body.push_str("## Recent UI Events\n");
+    if let Ok(q) = EVENTS.try_lock() {
+        if q.is_empty() {
+            body.push_str("(no events recorded yet)\n");
+        } else {
+            for e in q.iter() {
+                body.push_str(e);
+                body.push('\n');
+            }
+        }
+    }
+    body.push('\n');
+
+    body.push_str("## bodySOR Log (tail)\n");
+    if log_tail.is_empty() {
+        body.push_str("(no log file yet)\n");
+    } else {
+        body.push_str(&sanitize(&log_tail));
+        if !body.ends_with('\n') { body.push('\n'); }
+    }
+    body.push('\n');
+
+    let final_text = sanitize(&body);
+    let capped = if final_text.len() > MAX_REPORT_BYTES {
+        let mut end = MAX_REPORT_BYTES;
+        while end > 0 && !final_text.is_char_boundary(end) { end -= 1; }
+        &final_text[..end]
+    } else {
+        &final_text
+    };
+    std::fs::write(&file, capped.as_bytes()).map_err(|e| format!("cannot write report: {e}"))?;
+    Ok(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
