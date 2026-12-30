@@ -1,0 +1,12 @@
+[workspace]
+members = [
+    "crates/bodysor-core",
+    "crates/bodysor-dll",
+    "crates/bodysor-injector",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.88"

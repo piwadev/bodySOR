@@ -1,0 +1,11 @@
+[package]
+name = "bodysor-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Core catalog, wardrobe, store, body/face customization, persistence, and UI renderer for bodySOR."
+publish = false
+
+[dependencies]
+toml = "1.2.3"
+miniz_oxide = "0.8.9"
