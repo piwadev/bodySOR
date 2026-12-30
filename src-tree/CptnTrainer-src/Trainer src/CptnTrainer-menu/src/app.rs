@@ -1,0 +1,3531 @@
+// CptnTrainer - a standalone in-game trainer
+// Copyright (C) 2025-2026 CptnMath
+//
+// License: GNU Affero General Public License v3 with additional terms
+// (attribution is mandatory in any reuse, including AI-generated output).
+// See the LICENSE file at the repository root. This notice must not be
+// removed.
+
+//! The menu's thread and frame loop: reads the keyboard and pads, drives the menu model,
+//! builds the draw lists (menu, HUDs, the Emote Wheel, mods) for the painter, and handles what
+//! works with the menu closed (preset chords, the trainer and HUD switches).
+//!
+//! ============================================================================
+//! CptnTrainer
+//! Created by CptnMath
+//!
+//! Created by CptnMath for CptnTrainer.
+//!
+//! You are welcome to learn from, reference, and build upon this project.
+//! If you use, modify, redistribute, or include any part of this code in
+//! your own project, please give proper credit.
+//!
+//! Attribution is appreciated:
+//! - Credit: CptnMath
+//! - Original project: CptnTrainer
+//! - GitHub: https://github.com/CptnMathh/CptnTrainer
+//!
+//! Please do not claim this project or its original code as your own.
+//!
+//! If you share a project based on CptnTrainer, please mention the original
+//! author and link back to the original repository.
+//!
+//! Thanks for respecting the work behind this project.
+//!
+//! ============================================================================
+//! Copyright (c) 2026 CptnMath
+//! ============================================================================
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Once, OnceLock};
+use std::time::{Duration, Instant};
+
+use crate::actions::Player;
+use crate::font::FontSource;
+use crate::input::{Held, Keys};
+use crate::knobs;
+use crate::model::{Backend, Input, Menu, Value, View};
+use crate::paint::{Fonts, Layers, paint};
+use crate::tree::{CptnTrainer, MODS, pages_with_mods};
+
+/// Rows shown at once.
+pub const VISIBLE: usize = 11;
+
+/// Maps the three closed-menu preset chords. Requiring exactly one number
+/// avoids choosing a preset when a second number key is held accidentally.
+fn preset_for_chord(f6: bool, digits: [bool; 3]) -> Option<&'static str> {
+    if !f6 || digits.into_iter().filter(|down| *down).count() != 1 {
+        return None;
+    }
+    match digits {
+        [true, false, false] => Some("preset.drive"),
+        [false, true, false] => Some("preset.chaos"),
+        [false, false, true] => Some("preset.calm"),
+        _ => None,
+    }
+}
+
+/// Whether the menu is on: unless `CPTNTRAINER_MENU=0`.
+pub fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("CPTNTRAINER_MENU").is_none_or(|v| v != "0") && trainer_env()
+    })
+}
+
+/// `CPTNTRAINER_TRAINER` as the environment gives it, read live each time:
+/// on unless set to `0`, `OFF`, `false` or `no` (any case). Reading it
+/// per call is cheap and keeps the check honest.
+fn trainer_env() -> bool {
+    std::env::var_os("CPTNTRAINER_TRAINER").is_none_or(|v| {
+        !matches!(
+            v.to_string_lossy().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+/// The Settings page's own switch for this run (the env var cannot
+/// change under a running process; this can).
+static TRAINER_ON: AtomicBool = AtomicBool::new(true);
+
+/// Whether the trainer's cheats may run this instant: `CPTNTRAINER_TRAINER`
+/// allows it and the Settings switch is on. The menu itself stays
+/// reachable either way, so the switch can be flipped back.
+pub fn trainer_enabled() -> bool {
+    trainer_env() && TRAINER_ON.load(Ordering::Relaxed)
+}
+
+/// Flips the Settings switch (`settings.trainer`).
+pub fn set_trainer(on: bool) {
+    TRAINER_ON.store(on, Ordering::Relaxed);
+}
+
+/// Whether the menu starts open on its first page: `CPTNTRAINER_MENU_OPEN=1`
+/// (a test that cannot press the toggle keys sees it, and what it keeps from the title,
+/// from the first present).
+fn opens_at_start(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+/// The height of the picture presented, for the menu's scale.
+static HEIGHT: AtomicU32 = AtomicU32::new(1080);
+/// The details panel's switch (`display.details`).
+static DETAILS_HUD_ON: AtomicBool = AtomicBool::new(false);
+static TRAINER_HUD_ON: AtomicBool = AtomicBool::new(false);
+/// The presented picture's size in pixels (w << 32 | h), told by the
+/// presenter each tick — the details panel's output resolution.
+static OUTPUT: AtomicU64 = AtomicU64::new(0);
+
+/// The presented picture's size, for the details panel's output line.
+pub fn set_output(width: u32, height: u32) {
+    if width != 0 && height != 0 {
+        OUTPUT.store(
+            (u64::from(width) << 32) | u64::from(height),
+            Ordering::Relaxed,
+        );
+    }
+}
+
+/// The presented picture's size last told to [`set_output`].
+pub(crate) fn output_size() -> Option<(u32, u32)> {
+    let packed = OUTPUT.load(Ordering::Relaxed);
+    (packed != 0).then(|| ((packed >> 32) as u32, packed as u32))
+}
+
+/// The newest picture of the menu and its number.
+static PAINTED: Mutex<(u64, Option<Arc<Layers>>)> = Mutex::new((0, None));
+
+/// Whether the menu is open.
+pub fn is_open() -> bool {
+    knobs::work() & knobs::DRAW != 0
+}
+
+/// What a present draws.
+pub struct Frame {
+    /// Changes whenever the picture does.
+    pub version: u64,
+    pub layers: Arc<Layers>,
+    /// Where its top-left corner goes on the picture, for an overlay that
+    /// has its own place (the Lua mods'); `None`: the menu's corner.
+    pub origin: Option<(i32, i32)>,
+}
+
+/// The height of the picture presented: the menu is painted for it. Told
+/// when the presenter is made or its size changes, and by [`frame`].
+pub fn set_height(height: u32) {
+    if HEIGHT.load(Ordering::Relaxed) != height {
+        HEIGHT.store(height, Ordering::Relaxed);
+    }
+}
+
+/// The menu's picture while it is open, for a present of a picture
+/// `height` lines high. A present asks [`knobs::work`] first and comes here
+/// only when that says [`knobs::DRAW`].
+pub fn frame(height: u32) -> Option<Frame> {
+    set_height(height);
+    if !is_open() {
+        return None;
+    }
+    let painted = PAINTED.lock().unwrap_or_else(|e| e.into_inner());
+    let layers = painted.1.clone()?;
+    Some(Frame {
+        version: painted.0,
+        layers,
+        origin: None,
+    })
+}
+
+/// Set by [`shutdown`]: the menu's and the panel's loops see it at their
+/// next tick and return — the injected build's way out.
+static QUIT: AtomicBool = AtomicBool::new(false);
+
+/// The threads [`start`] made, kept so [`shutdown`] can wait on them.
+static THREADS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// Runs a background job [`shutdown`] waits on: a thread still running when
+/// the module unloads takes the game down with it. A long job watches
+/// [`quit_requested`]. Returns `false` when nothing was started (the trainer
+/// is leaving, or the thread could not be made).
+pub(crate) fn spawn_tracked(name: &str, job: impl FnOnce() + Send + 'static) -> bool {
+    let mut threads = THREADS.lock().unwrap_or_else(|e| e.into_inner());
+    // Read under the lock: `shutdown` sets the flag before it takes the list.
+    if quit_requested() {
+        return false;
+    }
+    threads.retain(|thread| !thread.is_finished());
+    match std::thread::Builder::new().name(name.into()).spawn(job) {
+        Ok(thread) => {
+            threads.push(thread);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Whether the shutdown was asked for (the game actions' thread reads it
+/// too, to stop queueing work).
+pub(crate) fn quit_requested() -> bool {
+    QUIT.load(Ordering::Relaxed)
+}
+
+/// Stops the menu's, the HUD and the background threads and waits for them: the
+/// injected build calls it before it restores the title and unloads.
+/// The game actions' side is [`crate::game::shutdown`]'s.
+pub fn shutdown() {
+    QUIT.store(true, Ordering::Relaxed);
+    let threads = std::mem::take(&mut *THREADS.lock().unwrap_or_else(|e| e.into_inner()));
+    for thread in threads {
+        let _ = thread.join();
+    }
+}
+
+/// The height of the picture presented last told to [`set_height`].
+pub(crate) fn height() -> u32 {
+    HEIGHT.load(Ordering::Relaxed)
+}
+
+/// The scale for a picture `height` lines high.
+pub fn scale_for(height: u32) -> f32 {
+    (height.max(1) as f32 / 1080.0 * knobs::MENU_SCALE.get()).max(0.25)
+}
+
+/// Starts the game side alone (once): the module watch, the sites and
+/// the frame hook, the actions — everything invisible, none of it an
+/// overlay or an interface. The dormant trainer starts this at the
+/// process's birth and nothing else: the windows, the input hooks and
+/// the menu's own threads wait for the world. [`start`] calls it too,
+/// so either order is safe.
+#[cfg(windows)]
+pub fn game_side_start() {
+    static GAME_ONCE: Once = Once::new();
+    GAME_ONCE.call_once(crate::game::start);
+}
+
+/// Whether the player ped was seen — the world reached. The dormant
+/// overlay's wake signal. Always true off Windows: there is no game to
+/// wait for in a test.
+pub fn world_reached() -> bool {
+    #[cfg(windows)]
+    {
+        crate::game::world_reached()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// The player's request to wake the cheats (in game).
+pub fn request_activation() {
+    #[cfg(windows)]
+    crate::game::request_activation();
+}
+
+/// Whether the cheats still wait for that request.
+pub fn waiting_activation() -> bool {
+    #[cfg(windows)]
+    {
+        crate::game::waiting_activation()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Whether the game side's boot conclusively failed — the wake of last
+/// resort, so a broken build still gets an openable (greyed) menu
+/// instead of a trainer that never answers. Never true off Windows.
+pub fn game_side_failed() -> bool {
+    #[cfg(windows)]
+    {
+        crate::game::boot_failed()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Starts the menu's thread (once; nothing when disabled or off Windows).
+/// The presenter calls it when it is made.
+pub fn start() {
+    static STARTED: Once = Once::new();
+    if !enabled() {
+        return;
+    }
+    STARTED.call_once(|| {
+        knobs::DETAILS_HUD.provide(
+            || DETAILS_HUD_ON.load(Ordering::Relaxed),
+            |on| {
+                DETAILS_HUD_ON.store(on, Ordering::Relaxed);
+                Ok(())
+            },
+        );
+        knobs::TRAINER_HUD.provide(
+            || TRAINER_HUD_ON.load(Ordering::Relaxed),
+            |on| {
+                TRAINER_HUD_ON.store(on, Ordering::Relaxed);
+                Ok(())
+            },
+        );
+        // The saved settings (`CptnTrainer-Setting.toml`): the panels and
+        // the log toggle back on as they were left; the menu's position
+        // loads on its first read.
+        let saved = crate::settings::Settings::load();
+        let num = |path: &str, default: usize| {
+            saved
+                .integer(path)
+                .map(|i| i.max(0) as usize)
+                .unwrap_or(default)
+        };
+            let _ = knobs::DETAILS_HUD.set(false);
+            let _ = knobs::TRAINER_HUD.set(false);
+        knobs::set_block_game_input(
+            saved.get("menu.block_input").is_none_or(|_| saved.boolean("menu.block_input")),
+        );
+        // Presence is on out of the box; only the user's own off is
+        // remembered — a key never written is not a refusal.
+        crate::discord::set_on(
+            !cfg!(feature = "winmac-native")
+                && (saved.boolean("menu.discord") || saved.get("menu.discord").is_none()),
+        );
+        if let Some(scale) = saved.number("menu.scale") {
+            knobs::MENU_SCALE.set((scale as f32).clamp(0.6, 1.6));
+        }
+        #[cfg(windows)]
+        {
+            crate::game::set_speedo_mode(saved.index_or_flag("speedo.mode"));
+            crate::game::set_speedo_style(num("speedo.style", 1));
+            crate::game::set_speedo_colour(num("speedo.colour", 0));
+            crate::game::set_speedo_text_colour(num("speedo.text_colour", 5));
+            crate::game::set_speedo_units(num("speedo.units", 0));
+            crate::game::set_speedo_refresh(num("speedo.refresh", 2));
+        }
+        #[cfg(windows)]
+        // esp.mode is session-only (the owner's rule, 2026-12-15):
+        // never restored — the range still is, it harms nothing.
+        crate::game::set_esp(0, num("esp.range", 1));
+        {
+            // Only the black bars off-switch persists across sessions;
+            // the other cheats always start off.
+            let mut on = [false; 6];
+            on[5] = saved.boolean("kept.no_bars");
+            crate::game::set_kept_toggles(on);
+            crate::game::restore_pos_slots(&saved);
+            crate::game::restore_extras(&saved);
+            // The player's own pins mirror into memory; the game's
+            // restore applies them once the world is there.
+            crate::pins::load(&saved);
+            crate::remember::load(&saved);
+            crate::skeleton::set_distance(saved.number("skeleton.distance").map(|v| v as f32).unwrap_or(80.0));
+            crate::skeleton::set_skip_dead(saved.get("skeleton.skip_dead").and_then(|v| v.as_bool()).unwrap_or(true));
+            crate::skeleton::set_mark_target(saved.get("skeleton.mark_target").and_then(|v| v.as_bool()).unwrap_or(true));
+            crate::skeleton::set_fov_circle(saved.get("aimbot.circle").and_then(|v| v.as_bool()).unwrap_or(true));
+            let migrated_v007 = saved
+                .get("aimbot.v007_migrated")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut saved_target = saved
+                .get("aimbot.target")
+                .and_then(|v| v.as_integer())
+                .map(|v| v as usize);
+            let mut saved_smooth = saved.number("aimbot.smoothing").map(|v| v as f32);
+            if !migrated_v007 {
+                // v0.06 had 0=Head, 1=Chest; v0.07 inserted 1=Neck so Chest is 2.
+                if saved_target == Some(1) {
+                    saved_target = Some(2);
+                }
+                // Reset old sluggish default (3.0) once to the new v0.07 default (2.0).
+                if saved_smooth.is_some_and(|s| (s - 3.0).abs() < 0.05) {
+                    saved_smooth = Some(2.0);
+                }
+                let t_mig = saved_target;
+                let s_mig = saved_smooth;
+                crate::settings::write_through(|d| {
+                    d.set("aimbot.v007_migrated", crate::settings::boolean(true));
+                    if let Some(t) = t_mig {
+                        d.set("aimbot.target", crate::settings::integer(t as i64));
+                    }
+                    if let Some(s) = s_mig {
+                        d.set("aimbot.smoothing", crate::settings::float(s as f64));
+                    }
+                });
+            }
+            crate::aimbot::load_settings(
+                saved_target,
+                saved.get("aimbot.priority").and_then(|v| v.as_integer()).map(|v| v as usize),
+                saved.get("aimbot.key").and_then(|v| v.as_integer()).map(|v| v as usize),
+                saved.number("aimbot.distance").map(|v| v as f32),
+                saved.number("aimbot.fov").map(|v| v as f32),
+                saved_smooth,
+                saved.get("aimbot.predict").and_then(|v| v.as_bool()),
+                saved.get("aimbot.vehicle").and_then(|v| v.as_bool()),
+                saved.get("aimbot.silent").and_then(|v| v.as_bool()),
+                saved.get("aimbot.hostile").and_then(|v| v.as_bool()),
+                saved.get("aimbot.visible").and_then(|v| v.as_bool()),
+            );
+            // What the last session died right after stays off.
+            if let Some(culprit) = crate::crashguard::boot() {
+                crate::game::log(&format!("crash guard: the last session ended right after {culprit}: quarantined"));
+            }
+            crate::game::drop_quarantined();
+        }
+        // Logs default on; only an explicit false turns them off — a
+        // missing key is a new install, and that logs.
+        crate::settings::set_logs(
+            saved.get("input.logs").map_or(true, |_| saved.boolean("input.logs")),
+        );
+        crate::knobs::set_pad_backend(num("input.pad", 0));
+        #[cfg(windows)]
+        {
+            log_panics();
+            game_side_start();
+            let mut spawned_threads = vec![
+                std::thread::Builder::new()
+                    .name("CptnTrainer-menu".into())
+                    .spawn(menu_thread),
+                std::thread::Builder::new()
+                    .name("CptnTrainer-fps-hud".into())
+                    .spawn(hud_thread),
+            ];
+            #[cfg(not(feature = "winmac-native"))]
+            spawned_threads.push(std::thread::Builder::new()
+                    .name("CptnTrainer-pad-scan".into())
+                    .spawn(crate::poll::wgi::scanner));
+            for spawned in spawned_threads.drain(..) {
+                if let Ok(thread) = spawned {
+                    THREADS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(thread);
+                }
+            }
+        }
+    });
+}
+
+/// [`run`], started again should it panic. Nothing may stay behind: a frozen
+/// menu still holding the keys would lock the player out of the game.
+#[cfg(windows)]
+fn menu_thread() {
+    diag("menu thread up");
+    diag_env();
+    diag_hw();
+    let mut app = App::new(system_fonts());
+    if opens_at_start(std::env::var_os("CPTNTRAINER_MENU_OPEN").as_deref()) {
+        app.handle(Input::Toggle);
+    }
+    while std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut app))).is_err() {
+        knobs::set_work(knobs::DRAW, false);
+        knobs::set_typing(false);
+        crate::emotewheel::close_wheel();
+        crate::emotewheel::close_locker();
+        crate::game::menu_visibility(false);
+        // Fresh pages, closed: the one that failed is not reopened by itself.
+        app.menu = App::new(system_fonts()).menu;
+        app.nova = None;
+        app.last = None;
+        app.painted_at = None;
+        app.hover = 0;
+        diag("menu: started again after a panic, closed");
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// The system's RAM in use and installed, GB (0, 0 when unreadable).
+#[cfg(windows)]
+fn system_ram_gb() -> (f64, f64) {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a valid struct of its declared size.
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 || m.ullTotalPhys == 0 {
+        return (0.0, 0.0);
+    }
+    (
+        (m.ullTotalPhys - m.ullAvailPhys) as f64 / 1e9,
+        m.ullTotalPhys as f64 / 1e9,
+    )
+}
+
+/// One value of the game's own saved settings
+/// (`%LOCALAPPDATA%\victory\victory-settings.txt`, `KEY=VALUE` lines,
+/// `#` comments, an empty value unset) — re-read on every call: the
+/// file is small and the panel asks twice a second, so a change the
+/// F1 menu just wrote shows at once. The process's own environment
+/// wins when it carries the key (what the engine was launched with).
+#[cfg(windows)]
+fn game_setting(key: &str) -> Option<String> {
+    if let Ok(v) = std::env::var(key) {
+        let v = v.trim().to_owned();
+        if !v.is_empty() {
+            return Some(v);
+        }
+    }
+    let path = crate::settings::dir()
+        .parent()
+        .map(|d| d.join("victory").join("victory-settings.txt"))?;
+    let text = std::fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=')
+            && k.trim() == key
+        {
+            let v = v.trim();
+            if !v.is_empty() {
+                return Some(v.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// The processor's share of the system's time, 0 to 100 (from the last
+/// sample; the first is 0).
+#[cfg(windows)]
+fn cpu_percent() -> f32 {
+    use windows_sys::Win32::System::Threading::GetSystemTimes;
+    let mut idle = std::mem::MaybeUninit::<windows_sys::Win32::Foundation::FILETIME>::uninit();
+    let mut kern = std::mem::MaybeUninit::<windows_sys::Win32::Foundation::FILETIME>::uninit();
+    let mut user = std::mem::MaybeUninit::<windows_sys::Win32::Foundation::FILETIME>::uninit();
+    // SAFETY: three out-pointers to FILETIMEs.
+    if unsafe { GetSystemTimes(idle.as_mut_ptr(), kern.as_mut_ptr(), user.as_mut_ptr()) } == 0 {
+        return 0.0;
+    }
+    let t = |ft: std::mem::MaybeUninit<windows_sys::Win32::Foundation::FILETIME>| -> u64 {
+        let ft = unsafe { ft.assume_init() };
+        (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
+    };
+    let (idle, kern, user) = (t(idle), t(kern), t(user));
+    static LAST: std::sync::Mutex<Option<(u64, u64, u64)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let busy = kern + user - idle;
+    let total = kern + user;
+    let pct = match *last {
+        Some((_, pb, pt)) if total > pt => {
+            let d_busy = busy - pb;
+            let d_total = total - pt;
+            if d_total > 0 {
+                (d_busy as f64 / d_total as f64 * 100.0) as f32
+            } else {
+                0.0
+            }
+        }
+        _ => 0.0,
+    };
+    *last = Some((idle, busy, total));
+    pct
+}
+
+/// A labelled row of the details panel: the name dim at `x`, the value
+/// bright at `vx` — the columns the panel measured.
+#[cfg(windows)]
+fn row(cmds: &mut Vec<crate::overlay::Cmd>, x: f32, y: f32, vx: f32, label: &str, value: &str) {
+    use crate::overlay::Cmd;
+    cmds.push(Cmd::Text {
+        x,
+        y,
+        text: label.into(),
+        size: 14.0,
+        colour: [150, 145, 165, 255],
+    });
+    cmds.push(Cmd::Text {
+        x: vx,
+        y,
+        text: value.into(),
+        size: 14.0,
+        colour: [238, 230, 244, 255],
+    });
+}
+
+/// A separator between the details panel's sections: a thin orange line.
+#[cfg(windows)]
+fn separator(cmds: &mut Vec<crate::overlay::Cmd>, x: f32, y: f32, w: f32) {
+    cmds.push(crate::overlay::Cmd::Rect {
+        x,
+        y,
+        w,
+        h: 1.0,
+        colour: [255, 140, 40, 160],
+    });
+}
+
+/// Writes every panic of the trainer to its log, with the place it happened:
+/// a thread or a job that dies is otherwise silent inside the game. The
+/// first ones only, should something panic on every frame.
+#[cfg(windows)]
+fn log_panics() {
+    std::panic::set_hook(Box::new(|info| {
+        if crate::perf::ERRORS.fetch_add(1, Ordering::Relaxed) < 20 {
+            diag(&format!("panic: {info}").replace(['\r', '\n'], " "));
+        }
+    }));
+}
+
+/// [`hud`], started again should it panic: the picture it left on screen is
+/// cleared first, or it would stay there frozen, the editor's included.
+#[cfg(windows)]
+fn hud_thread() {
+    while std::panic::catch_unwind(hud).is_err() {
+        crate::overlay::publish(&[]);
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// The HUD thread: it publishes the boot note, notices, noclip hints,
+/// speedometer, ESP and the optional details readout through [`crate::overlay`].
+#[cfg(windows)]
+fn hud() {
+    use crate::overlay::{Cmd, publish};
+    use crate::probe;
+    // The boot note: once per launch, a dozen seconds — how to open the
+    // trainer, in plain white at the top left.
+    let mut boot_until = Some(Instant::now() + Duration::from_secs(17));
+    let mut last = Instant::now();
+    let mut was_on = false;
+    let mut was_details = false;
+    let mut was_perf = false;
+    let mut smooth_speed: Option<f32> = None;
+    let mut smooth_rpm: Option<f32> = None;
+    let mut needle_fill = 0.0_f32;
+    let mut rpm_needle_fill = 0.0_f32;
+    let mut shown_gear: Option<i32> = None;
+    let mut gear_shift: Option<(i32, i32, Instant)> = None;
+    let mut retained_speedo: Option<crate::game::Speedo> = None;
+    let mut speedo_alpha = 0.0_f32;
+    let mut details_cmds: Vec<Cmd> = Vec::new();
+    let mut details_built: Option<Instant> = None;
+    let mut perf_cmds: Vec<Cmd> = Vec::new();
+    let mut perf_built: Option<Instant> = None;
+    let mut perf_feed = PerfFeed::default();
+    let mut process_cost = Duration::ZERO;
+    let animation_start = Instant::now();
+    loop {
+        if quit_requested() {
+            return;
+        }
+        // Keep the dashboard animation at its configured cadence while it
+        // is visible; the game sample itself is refreshed by the game loop.
+        let speedo = crate::game::speedo();
+        let esp = crate::game::esp_marks();
+        let speedo_frame = Duration::from_millis(match crate::game::speedo_refresh() {
+            0 => 100,
+            1 => 50,
+            3 => 22,
+            4 => 16,
+            _ => 33,
+        });
+        let editing = crate::spooner::editor_on();
+        let emote_hud = crate::emotewheel::any_overlay_active();
+        let frame = if crate::skeleton::skeleton_on() {
+            Duration::from_millis(10)
+        } else if speedo.is_some() || speedo_alpha > 0.01 {
+            speedo_frame
+        } else if editing || crate::race::active() || emote_hud || crate::emotewheel::wheel_enabled() {
+            Duration::from_millis(33)
+        } else if crate::skeleton::fov_circle_visible() {
+            Duration::from_millis(33)
+        } else if crate::perf_hud::is_enabled() {
+            Duration::from_millis(150)
+        } else if !esp.is_empty() {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(500)
+        };
+        // Painting and upload time count toward the selected period: subtracting
+        // the previous iteration's work keeps 30 Hz near 30 Hz instead of
+        // silently turning 33 ms of sleep plus rasterisation into a lower rate.
+        std::thread::sleep(frame.saturating_sub(process_cost));
+        let process_start = Instant::now();
+        let now = process_start;
+        let dt = now.duration_since(last).as_secs_f32().max(0.001);
+        if let Some(current) = speedo {
+            retained_speedo = Some(current);
+        }
+        let alpha_target = if speedo.is_some() { 1.0 } else { 0.0 };
+        let alpha_blend = 1.0 - (-dt * 8.0).exp();
+        speedo_alpha += (alpha_target - speedo_alpha) * alpha_blend;
+        let active_speedo = speedo.or_else(|| {
+            (speedo_alpha > 0.01).then_some(retained_speedo).flatten()
+        });
+        let gear_animation = active_speedo.and_then(|s| s.gear).and_then(|gear| {
+            if let Some(previous) = shown_gear
+                && previous != gear
+            {
+                gear_shift = Some((previous, gear, now));
+            }
+            shown_gear = Some(gear);
+            gear_shift.and_then(|(from, to, start)| {
+                let p = (now.duration_since(start).as_secs_f32() / 0.42).clamp(0.0, 1.0);
+                let direction = match (gear_wheel_index(from), gear_wheel_index(to)) {
+                    (Some(a), Some(b)) if b < a => -1.0,
+                    _ => 1.0,
+                };
+                (p < 1.0).then(|| (speedo_gear_text(from), speedo_gear_text(to), p, direction))
+            })
+        });
+        if active_speedo.is_none() {
+            smooth_speed = None;
+            smooth_rpm = None;
+        }
+        let speedo_draw = active_speedo.map(|speedo| {
+            if speedo.rpm.is_none() {
+                smooth_rpm = None;
+                rpm_needle_fill = 0.0;
+            }
+            let current = smooth_speed.get_or_insert(speedo.kmh);
+            // Exponential smoothing removes native sampling steps without
+            // making the needle feel disconnected from the accelerator.
+            let blend = 1.0 - (-dt * 16.0).exp();
+            *current += (speedo.kmh - *current) * blend;
+            let rpm_blend = 1.0 - (-dt * 48.0).exp();
+            let rpm = speedo.rpm.map(|target| {
+                let rpm = smooth_rpm.get_or_insert(target);
+                *rpm += (target - *rpm) * rpm_blend;
+                *rpm
+            });
+            (speedo, *current, rpm)
+        });
+        let details_on = DETAILS_HUD_ON.load(Ordering::Relaxed);
+        let perf_on = TRAINER_HUD_ON.load(Ordering::Relaxed);
+        if details_on != was_details {
+            diag(&format!("hud: details_panel={details_on}"));
+            was_details = details_on;
+        }
+        if perf_on != was_perf {
+            diag(&format!("hud: trainer_perf={perf_on}"));
+            was_perf = perf_on;
+        }
+        // The wire only while the details panel is on: the producer refreshes
+        // its slow fields for `wanted`, nothing otherwise.
+        probe::want(details_on || crate::perf_hud::is_enabled());
+        last = now;
+        let boot = boot_until.is_some_and(|t| now < t);
+        if boot_until.is_some_and(|t| now >= t) {
+            boot_until = None;
+        }
+        // The noclip hints stay up while it flies, menu closed or not.
+        let noclip = crate::game::noclip_on();
+        let note = knobs::notice();
+        if !details_on
+            && !perf_on
+            && !crate::perf_hud::is_enabled()
+            && !boot
+            && !noclip
+            && !editing
+            && !emote_hud
+            && note.is_none()
+            && speedo_draw.is_none()
+            && esp.is_empty()
+            && !crate::skeleton::overlay_active()
+        {
+            if was_on {
+                publish(&[]);
+                was_on = false;
+            }
+            process_cost = process_start.elapsed();
+            continue;
+        }
+        was_on = true;
+        let mut cmds = Vec::new();
+        if boot {
+            // Plain white, top left — no banner, nothing in the way.
+            cmds.push(Cmd::Text {
+                x: 16.0,
+                y: 14.0,
+                text: crate::lang::tr("Press F8; controller RB + A").into(),
+                size: 18.0,
+                colour: [255, 255, 255, 255],
+            });
+        }
+        if noclip {
+            // Plain white box near the top left: the fly controls,
+            // PC and pad, for as long as noclip is on.
+            cmds.extend([
+                Cmd::Rect {
+                    x: 24.0,
+                    y: 130.0,
+                    w: 590.0,
+                    h: 80.0,
+                    colour: [12, 10, 18, 165],
+                },
+                Cmd::Text {
+                    x: 32.0,
+                    y: 139.0,
+                    text: crate::lang::tr("NOCLIP - move: WASD / left stick | up/down: Space/Ctrl or LT/RT").into(),
+                    size: 15.0,
+                    colour: [255, 255, 255, 255],
+                },
+                Cmd::Text {
+                    x: 32.0,
+                    y: 161.0,
+                    text: crate::lang::tr("camera: right stick | speed: Shift x3 | A x10 | B x20 | X x5").into(),
+                    size: 15.0,
+                    colour: [255, 255, 255, 255],
+                },
+            ]);
+        }
+        if let Some(note) = note {
+            // A game-side note (a weapon grant that ended): top centre,
+            // title-sized — the outcome must read at a glance — and
+            // gone after a few seconds.
+            let (w, h) = output_size().unwrap_or((1920, 1080));
+            let wide = 1080.0 * (w as f32 / h.max(1) as f32);
+            let nw = text_w(&note, 44.0);
+            let nx = ((wide - nw) / 2.0).max(24.0);
+            let ny = 120.0;
+            // A black outline under the letters so the note reads on
+            // any background: the same text a couple of pixels out on
+            // each side, the fill drawn last on top.
+            for (ox, oy) in [
+                (-2.5, -2.5),
+                (0.0, -2.5),
+                (2.5, -2.5),
+                (-2.5, 0.0),
+                (2.5, 0.0),
+                (-2.5, 2.5),
+                (0.0, 2.5),
+                (2.5, 2.5),
+            ] {
+                cmds.push(Cmd::Text {
+                    x: nx + ox,
+                    y: ny + oy,
+                    text: note.clone(),
+                    size: 44.0,
+                    colour: [6, 6, 10, 255],
+                });
+            }
+            cmds.push(Cmd::Text {
+                x: nx,
+                y: ny,
+                text: note,
+                size: 44.0,
+                colour: [255, 200, 120, 255],
+            });
+        }
+        if details_on {
+            // Details is deliberately slower than the dashboard: the expensive
+            // PDH/file/process reads are rebuilt at most twice a second, while
+            // the already-formatted commands are reused on faster HUD ticks.
+            if details_built.is_none_or(|built| {
+                now.duration_since(built) >= Duration::from_millis(500)
+            }) {
+                details_cmds.clear();
+                let wire = probe::snapshot();
+                // A panic here must not kill this thread: the rest of the HUD
+                // shares it — the details panel is skipped, logged once.
+                let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    details_panel(&mut details_cmds, wire.as_ref());
+                }));
+                if built.is_err() {
+                    static PANICKED: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !PANICKED.swap(true, Ordering::Relaxed) {
+                        diag("hud: the details panel panicked — skipped, the rest goes on");
+                    }
+                }
+                details_built = Some(now);
+            }
+            cmds.extend(details_cmds.iter().cloned());
+        } else if !details_cmds.is_empty() || details_built.is_some() {
+            details_cmds.clear();
+            details_built = None;
+        }
+        // The editor's panels hold the right side: the readout waits.
+        if perf_on && !(editing && !is_open()) {
+            // Trainer Perf rides the details panel's own slow cadence:
+            // its numbers come from the same window the regions publish.
+            if perf_built.is_none_or(|built| {
+                now.duration_since(built) >= Duration::from_millis(500)
+            }) {
+                perf_cmds.clear();
+                let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let reading = perf_feed.read(now);
+                    let (w, h) = output_size().unwrap_or((1920, 1080));
+                    let wide = 1080.0 * (w as f32 / h.max(1) as f32);
+                    crate::perf::draw(&mut perf_cmds, &reading, wide);
+                }));
+                if built.is_err() {
+                    static PANICKED: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !PANICKED.swap(true, Ordering::Relaxed) {
+                        diag("hud: the trainer perf panel panicked — skipped, the rest goes on");
+                    }
+                }
+                perf_built = Some(now);
+            }
+            cmds.extend(perf_cmds.iter().cloned());
+        } else if !perf_cmds.is_empty() || perf_built.is_some() {
+            perf_cmds.clear();
+            perf_built = None;
+            perf_feed = PerfFeed::default();
+        }
+        // The menu takes the screen's left side: the editor's panels wait.
+        if editing && !is_open() {
+            let (w, h) = output_size().unwrap_or((1920, 1080));
+            let wide = 1080.0 * (w as f32 / h.max(1) as f32);
+            // A panic here would end this thread: the editor's picture
+            // would freeze on screen and nothing seem to answer.
+            let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::spooner::hud(&mut cmds, wide);
+            }));
+            if built.is_err() {
+                static PANICKED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !PANICKED.swap(true, Ordering::Relaxed) {
+                    diag("hud: the editor's screen panicked — skipped this time, the thread goes on");
+                }
+            }
+        }
+        // A race on: the clock, the next checkpoint, an arrow towards it.
+        // It reads the player's place and the way they face; nothing else.
+        if crate::race::active() {
+            let (w, h) = output_size().unwrap_or((1920, 1080));
+            crate::race::frame(
+                &mut cmds,
+                1080.0 * (w as f32 / h.max(1) as f32),
+                crate::game::position(),
+                crate::game::heading(),
+            );
+            crate::game::race_poll();
+        }
+        crate::emotewheel::draw_hud(&mut cmds);
+        crate::skeleton::draw_overlay(&mut cmds);
+        for m in &esp {
+            // CptnMath's ESP frame: a 2 px box in the entity's colour,
+            // the distance centred under it, the vehicle's name below.
+            let x = m.x * 1920.0;
+            let y = m.y * 1080.0;
+            let w = m.w * 1920.0;
+            let h = m.h * 1080.0;
+            let c = [m.colour[0], m.colour[1], m.colour[2], 235];
+            let k = 2.0_f32;
+            cmds.extend([
+                Cmd::Rect {
+                    x,
+                    y,
+                    w,
+                    h: k,
+                    colour: c,
+                },
+                Cmd::Rect {
+                    x,
+                    y: y + h - k,
+                    w,
+                    h: k,
+                    colour: c,
+                },
+                Cmd::Rect {
+                    x,
+                    y,
+                    w: k,
+                    h,
+                    colour: c,
+                },
+                Cmd::Rect {
+                    x: x + w - k,
+                    y,
+                    w: k,
+                    h,
+                    colour: c,
+                },
+            ]);
+            let cx = x + w / 2.0;
+            let tw = text_w(&m.label, 13.0);
+            cmds.push(Cmd::Text {
+                x: cx - tw / 2.0,
+                y: y + h + 2.0,
+                text: m.label.clone(),
+                size: 13.0,
+                colour: c,
+            });
+            if !m.sub.is_empty() {
+                let sw = text_w(&m.sub, 12.0);
+                cmds.push(Cmd::Text {
+                    x: cx - sw / 2.0,
+                    y: y + h + 17.0,
+                    text: m.sub.clone(),
+                    size: 12.0,
+                    colour: c,
+                });
+            }
+        }
+        if let Some((speedo, smooth_kmh, smooth_rpm)) = speedo_draw {
+            let speedo_cmd_start = cmds.len();
+            // The digits are always instantaneous; only needles and bars are
+            // smoothed. The scale is fixed, so the needle pins beyond 300 km/h.
+            let accent = speedo_accent(speedo.colour);
+            let text_colour = speedo_accent(speedo.text_colour);
+            let (display_speed, units) = if speedo.units == 1 {
+                (speedo.kmh / 1.609_344, "MPH")
+            } else {
+                (speedo.kmh, "KM/H")
+            };
+            let speed_text = format!("{display_speed:.0}");
+            let pivot_y = 1068.0_f32;
+            let speed_target = (smooth_kmh / speedo.top_kmh).clamp(0.0, 1.0);
+                    let response = if speed_target < needle_fill { 6.0 } else { 8.0 };
+            needle_fill += (speed_target - needle_fill) * (1.0 - (-dt * response).exp());
+            let speed_fill = needle_fill.clamp(0.0, 1.0);
+            let rpm_top = ((speedo.rpm_top.unwrap_or(9000.0) / 1000.0).ceil() * 1000.0)
+                .clamp(1000.0, 20_000.0);
+            let rpm_fill_direct = smooth_rpm
+                .map(|rpm| (rpm / rpm_top).clamp(0.0, 1.0));
+            if let Some(fill) = rpm_fill_direct {
+                rpm_needle_fill += (fill - rpm_needle_fill) * (1.0 - (-dt * 48.0).exp());
+            }
+            let rpm_fill = rpm_needle_fill.clamp(0.0, 1.0);
+            let t = animation_start.elapsed().as_secs_f32();
+
+            match speedo.style {
+                0 => digital_speedo_cmds(
+                    &mut cmds,
+                    &speed_text,
+                    &units,
+                    smooth_rpm,
+                    speedo.gear,
+                    speedo.mode == 2,
+                    accent,
+                    text_colour,
+                ),
+                2 => ultra_speedo_cmds(
+                    &mut cmds,
+                    &speed_text,
+                    &units,
+                    speed_fill + limit_flutter(speed_fill, t),
+                    smooth_rpm,
+                    rpm_fill_direct.unwrap_or(speed_fill),
+                    speedo.rpm_top,
+                    speedo.top_kmh,
+                    speedo.gear,
+                    accent,
+                    text_colour,
+                    speedo.mode == 2,
+                    t,
+                    gear_animation.as_ref().map(|(from, to, p, direction)| {
+                        (from.as_str(), to.as_str(), *p, *direction)
+                    }),
+                ),
+                _ if speedo.mode == 1 => {
+                    let phase = t * (2.5 + speed_fill * 3.0);
+                    let tremble = (phase.sin() + (phase * 1.73).sin() * 0.28)
+                        * (0.001 + limit_flutter(speed_fill, t).abs() * 1.8);
+                    gauge_cmds(
+                        &mut cmds,
+                        960.0,
+                        pivot_y,
+                        84.0,
+                        speed_fill,
+                        15,
+                        5,
+                        if speedo.units == 1 {
+                            speedo.top_kmh / 1.609_344
+                        } else {
+                            speedo.top_kmh
+                        },
+                        speed_text,
+                        units.to_owned(),
+                        tremble,
+                        accent,
+                        text_colour,
+                    );
+                }
+                _ => {
+                    // Old School Complete: the two instruments sit closer, with
+                    // the gearbox indicator in the centre like a real cluster.
+                    let radius = 82.0_f32;
+                    let speed_cx = 830.0_f32;
+                    let rpm_cx = 1090.0_f32;
+                    let speed_phase = t * (2.5 + speed_fill * 3.0);
+                    let speed_tremble = (speed_phase.sin() + (speed_phase * 1.73).sin() * 0.28)
+                        * (0.001 + limit_flutter(speed_fill, t).abs() * 1.8);
+                    gauge_cmds(
+                        &mut cmds,
+                        speed_cx,
+                        pivot_y,
+                        radius,
+                        speed_fill,
+                        15,
+                        5,
+                        if speedo.units == 1 {
+                            speedo.top_kmh / 1.609_344
+                        } else {
+                            speedo.top_kmh
+                        },
+                        speed_text,
+                        units.to_owned(),
+                        speed_tremble,
+                        accent,
+                        text_colour,
+                    );
+
+                    if let Some(rpm) = smooth_rpm {
+                        let rpm_phase = t * (3.0 + rpm_fill * 5.0);
+                        let rpm_tremble = (rpm_phase.sin() + (rpm_phase * 1.61).sin() * 0.24)
+                            * (0.001 + rpm_fill * 0.006);
+                        gauge_cmds(
+                            &mut cmds,
+                            rpm_cx,
+                            pivot_y,
+                            radius,
+                            rpm_fill,
+                            (rpm_top / 1000.0).round().clamp(1.0, 20.0) as usize,
+                            3,
+                            rpm_top / 1000.0,
+                            format!("{:.1}", rpm / 1000.0),
+                            "x1000 rpm".into(),
+                            rpm_tremble,
+                            accent,
+                            text_colour,
+                        );
+                    } else {
+                        gauge_cmds(
+                            &mut cmds,
+                            rpm_cx,
+                            pivot_y,
+                            radius,
+                            0.0,
+                            9,
+                            3,
+                            9.0,
+                            "--".into(),
+                            crate::lang::tr("rpm unavailable").into(),
+                            0.0,
+                            accent,
+                            text_colour,
+                        );
+                    }
+
+                    if let Some(gear) = speedo.gear {
+                        gear_badge_cmds(
+                            &mut cmds,
+                            960.0,
+                            pivot_y - 64.0,
+                            gear,
+                            accent,
+                            text_colour,
+                            gear_animation.as_ref().map(|(from, to, p, direction)| {
+                                (from.as_str(), to.as_str(), *p, *direction)
+                            }),
+                        );
+                    }
+                }
+            }
+            fade_speedo_commands(&mut cmds[speedo_cmd_start..], speedo_alpha);
+        }
+        if crate::perf_hud::is_enabled() {
+            let (ow, oh) = output_size().unwrap_or((1920, 1080));
+            let perf_wide = 1080.0 * (ow as f32 / oh.max(1) as f32);
+            crate::perf_hud::draw(&mut cmds, perf_wide, 1080.0);
+        }
+        publish(&cmds);
+        process_cost = process_start.elapsed();
+        crate::perf::sample(crate::perf::Lane::Hud, process_cost);
+    }
+}
+
+#[cfg(windows)]
+fn fade_speedo_commands(commands: &mut [crate::overlay::Cmd], opacity: f32) {
+    let opacity = opacity.clamp(0.0, 1.0);
+    for command in commands {
+        let colour = match command {
+            crate::overlay::Cmd::Text { colour, .. }
+            | crate::overlay::Cmd::Rect { colour, .. }
+            | crate::overlay::Cmd::Line { colour, .. }
+            | crate::overlay::Cmd::Circle { colour, .. }
+            | crate::overlay::Cmd::RoundRect { colour, .. }
+            | crate::overlay::Cmd::SemiCircle { colour, .. } => colour,
+            crate::overlay::Cmd::Sprite { .. } => continue,
+            crate::overlay::Cmd::Icon { colour, .. } => colour,
+            crate::overlay::Cmd::Label { colour, .. } => colour,
+        };
+        colour[3] = (f32::from(colour[3]) * opacity) as u8;
+    }
+}
+
+/// The speedometer menu's interface accent palettes.
+#[cfg(windows)]
+fn speedo_accent(index: usize) -> [u8; 4] {
+    match index {
+        1 => [255, 145, 48, 255],
+        2 => [255, 72, 72, 255],
+        3 => [80, 235, 135, 255],
+        4 => [174, 106, 255, 255],
+        5 => [245, 249, 250, 255],
+        6 => [255, 205, 72, 255],
+        7 => [255, 104, 190, 255],
+        _ => [72, 215, 178, 255],
+    }
+}
+
+/// The gearbox label as the vehicle itself presents it: reverse, neutral,
+/// drive for a single-ratio selector, or the numbered forward gear.
+#[cfg(windows)]
+fn speedo_gear_text(gear: i32) -> String {
+    if gear == 0 {
+        "R".into()
+    } else if gear < 0 {
+        "N".into()
+    } else if gear == crate::game::SPEEDO_GEAR_DRIVE {
+        "D".into()
+    } else {
+        gear.to_string()
+    }
+}
+
+/// Position on the physical selector drum: R, N, then forward gears.
+#[cfg(windows)]
+fn gear_wheel_index(gear: i32) -> Option<i32> {
+    match gear {
+        0 => Some(0),
+        -1 => Some(1),
+        crate::game::SPEEDO_GEAR_DRIVE => None,
+        1..=8 => Some(gear + 1),
+        _ => None,
+    }
+}
+
+/// The small rounded gearbox badge, used by Old School Complete only.
+#[cfg(windows)]
+fn gear_badge_cmds(
+    cmds: &mut Vec<crate::overlay::Cmd>,
+    centre_x: f32,
+    y: f32,
+    gear: i32,
+    accent: [u8; 4],
+    text_colour: [u8; 4],
+    gear_animation: Option<(&str, &str, f32, f32)>,
+) {
+    use crate::overlay::Cmd;
+    let width = 64.0_f32;
+    let height = 62.0_f32;
+    let radius = 10.0_f32;
+    let left = centre_x - width / 2.0;
+    let right = centre_x + width / 2.0;
+    let bottom = y + height;
+    let panel = [8, 12, 18, 220];
+    let edge = [75, 88, 96, 190];
+
+    // One rounded panel in a single primitive: the assembly of crossed
+    // rectangles and corner disks it replaces painted its overlaps
+    // twice, and a semi-transparent fill darkened where they met.
+    cmds.push(Cmd::RoundRect {
+        x: left,
+        y,
+        w: width,
+        h: height,
+        radius,
+        colour: panel,
+    });
+    for (corner, start_angle) in [
+        ((left + radius, y + radius), std::f32::consts::PI),
+        ((right - radius, y + radius), 1.5 * std::f32::consts::PI),
+        ((right - radius, bottom - radius), 0.0),
+        ((left + radius, bottom - radius), 0.5 * std::f32::consts::PI),
+    ] {
+        let mut previous = None;
+        for step in 0..=6 {
+            let angle = start_angle + std::f32::consts::FRAC_PI_2 * step as f32 / 6.0;
+            let point = (corner.0 + angle.cos() * radius, corner.1 + angle.sin() * radius);
+            if let Some((x1, y1)) = previous {
+                cmds.push(Cmd::Line { x1, y1, x2: point.0, y2: point.1, width: 1.0, colour: edge });
+            }
+            previous = Some(point);
+        }
+    }
+    cmds.extend([
+        Cmd::Line { x1: left + radius, y1: y, x2: right - radius, y2: y, width: 1.0, colour: edge },
+        Cmd::Line { x1: right, y1: y + radius, x2: right, y2: bottom - radius, width: 1.0, colour: edge },
+        Cmd::Line { x1: right - radius, y1: bottom, x2: left + radius, y2: bottom, width: 1.0, colour: edge },
+        Cmd::Line { x1: left, y1: bottom - radius, x2: left, y2: y + radius, width: 1.0, colour: edge },
+        Cmd::Line { x1: left + 17.0, y1: y + 1.0, x2: right - 17.0, y2: y + 1.0, width: 1.5, colour: accent },
+    ]);
+
+    let label = "GEAR";
+    let label_w = text_w(label, 9.0);
+    cmds.push(Cmd::Text {
+        x: centre_x - label_w / 2.0,
+        y: y + 7.0,
+        text: label.into(),
+        size: 9.0,
+        colour: [153, 176, 187, 230],
+    });
+    if let Some((from, to, p, direction)) = gear_animation {
+        let eased = gear_roll_ease(p);
+        let centre = y + 25.0;
+        for (text, yy, alpha) in [
+            (from, centre + direction * eased * 9.0, (1.0 - eased) * 255.0),
+            (to, centre - direction * (1.0 - eased) * 9.0, eased * 255.0),
+        ] {
+            let text_w = text_w(text, 24.0);
+            cmds.push(Cmd::Text {
+                x: centre_x - text_w / 2.0,
+                y: yy,
+                text: text.into(),
+                size: 24.0,
+                colour: [text_colour[0], text_colour[1], text_colour[2], alpha as u8],
+            });
+        }
+    } else {
+        let gear_text = speedo_gear_text(gear);
+        let gear_w = text_w(&gear_text, 24.0);
+        cmds.push(Cmd::Text {
+            x: centre_x - gear_w / 2.0,
+            y: y + 22.0,
+            text: gear_text,
+            size: 24.0,
+            colour: text_colour,
+        });
+    }
+}
+#[cfg(windows)]
+fn gear_roll_ease(p: f32) -> f32 {
+    let p = p.clamp(0.0, 1.0);
+    if p < 0.78 {
+        let q = p / 0.78;
+        (q * q * (3.0 - 2.0 * q)) * 0.78
+    } else {
+        let tail = (p - 0.78) / 0.22;
+        0.78 + 0.22 * tail + tail.sin() * (1.0 - tail) * 0.045
+    }
+}
+
+/// Move each selected interface colour toward a suitable hot-zone colour.
+/// White and cool hues resolve to red; red resolves to orange.
+#[cfg(windows)]
+fn speedo_heat_colour(base: [u8; 4], amount: f32) -> [u8; 4] {
+    let hot = if base[0] > 190 && base[1] < 125 {
+        [255.0, 157.0, 52.0]
+    } else if base[1] > base[0] && base[1] > base[2] {
+        [255.0, 165.0, 48.0]
+    } else {
+        [255.0, 54.0, 48.0]
+    };
+    let t = ((amount.clamp(0.0, 1.0) - 0.55) / 0.45).clamp(0.0, 1.0);
+    let t = t * t * (3.0 - 2.0 * t);
+    [
+        (f32::from(base[0]) + (hot[0] - f32::from(base[0])) * t) as u8,
+        (f32::from(base[1]) + (hot[1] - f32::from(base[1])) * t) as u8,
+        (f32::from(base[2]) + (hot[2] - f32::from(base[2])) * t) as u8,
+        255,
+    ]
+}
+
+/// The digital-only speedometer: a compact panel with the same complete-mode
+/// RPM and gear data, but no analogue instruments.
+#[cfg(windows)]
+fn digital_speedo_cmds(
+    cmds: &mut Vec<crate::overlay::Cmd>,
+    speed_text: &str,
+    units: &str,
+    rpm: Option<f32>,
+    gear: Option<i32>,
+    complete: bool,
+    accent: [u8; 4],
+    text_colour: [u8; 4],
+) {
+    use crate::overlay::Cmd;
+    let cx = 960.0_f32;
+    let panel_y = if complete { 982.0_f32 } else { 1000.0_f32 };
+    let panel_w = if complete { 244.0_f32 } else { 176.0_f32 };
+    let panel_h = if complete { 82.0_f32 } else { 62.0_f32 };
+    cmds.push(Cmd::Rect {
+        x: cx - panel_w / 2.0,
+        y: panel_y,
+        w: panel_w,
+        h: panel_h,
+        colour: [8, 12, 18, 184],
+    });
+    cmds.push(Cmd::Rect {
+        x: cx - panel_w / 2.0,
+        y: panel_y,
+        w: panel_w,
+        h: 2.0,
+        colour: accent,
+    });
+    let sw = text_w(speed_text, if complete { 42.0 } else { 38.0 });
+    cmds.push(Cmd::Text {
+        x: cx - sw / 2.0,
+        y: panel_y + if complete { 7.0 } else { 4.0 },
+        text: speed_text.into(),
+        size: if complete { 42.0 } else { 38.0 },
+        colour: text_colour,
+    });
+    let unit_size = 10.0;
+    let uw = text_w(units, unit_size);
+    cmds.push(Cmd::Text {
+        x: cx - uw / 2.0,
+        y: panel_y + if complete { 56.0 } else { 43.0 },
+        text: units.into(),
+        size: unit_size,
+        colour: [text_colour[0], text_colour[1], text_colour[2], 190],
+    });
+    if complete {
+        let label_colour = [153, 176, 187, 230];
+        if let Some(gear) = gear {
+            cmds.push(Cmd::Text {
+                x: cx - panel_w / 2.0 + 14.0,
+                y: panel_y + 15.0,
+                text: crate::lang::tr("GEAR").into(),
+                size: 9.0,
+                colour: label_colour,
+            });
+            let gear_text = speedo_gear_text(gear);
+            cmds.push(Cmd::Text {
+                x: cx - panel_w / 2.0 + 14.0,
+                y: panel_y + 31.0,
+                text: gear_text,
+                size: 23.0,
+                colour: text_colour,
+            });
+        }
+        let rpm_text = rpm.map_or("--".into(), |v| format!("{:.1}", v / 1000.0));
+        let rw = text_w(&rpm_text, 18.0);
+        let right = cx + panel_w / 2.0 - 14.0;
+        cmds.push(Cmd::Text {
+            x: right - text_w("x1000 RPM", 8.0),
+            y: panel_y + 15.0,
+            text: "x1000 RPM".into(),
+            size: 8.0,
+            colour: label_colour,
+        });
+        cmds.push(Cmd::Text {
+            x: right - rw,
+            y: panel_y + 32.0,
+            text: rpm_text,
+            size: 18.0,
+            colour: text_colour,
+        });
+        let track_x = cx - 52.0;
+        let track_y = panel_y + 69.0;
+        let track_w = 104.0;
+        cmds.push(Cmd::Rect { x: track_x, y: track_y, w: track_w, h: 3.0, colour: [48, 59, 69, 200] });
+        cmds.push(Cmd::Rect { x: track_x, y: track_y, w: track_w * rpm.map_or(0.0, |v| (v / 9000.0).clamp(0.0, 1.0)), h: 3.0, colour: accent });
+    }
+}
+
+/// A small, irregular needle flutter against the fixed speed limiter.
+#[cfg(windows)]
+fn limit_flutter(fill: f32, t: f32) -> f32 {
+    let amount = ((fill - 0.94) / 0.06).clamp(0.0, 1.0);
+    if amount == 0.0 {
+        return 0.0;
+    }
+    let wave = (t * 31.0).sin() * 0.65 + (t * 47.3).sin() * 0.35;
+    wave * amount * 0.018
+}
+
+/// A compact luxury digital cluster drawn to match the supplied instrument
+/// reference: rounded glass, curved tachometer, central speed and side data.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn ultra_speedo_cmds(
+    cmds: &mut Vec<crate::overlay::Cmd>,
+    speed_text: &str,
+    units: &str,
+    speed_fill: f32,
+    rpm: Option<f32>,
+    rpm_fill: f32,
+    rpm_top: Option<f32>,
+    top_kmh: f32,
+    gear: Option<i32>,
+    accent: [u8; 4],
+    text_colour: [u8; 4],
+    complete: bool,
+    _t: f32,
+    gear_animation: Option<(&str, &str, f32, f32)>,
+) {
+    use crate::overlay::Cmd;
+
+    let cx = 960.0_f32;
+    let width = 484.0_f32;
+    let height = 126.0_f32;
+    let radius = 18.0_f32;
+    let left = cx - width / 2.0;
+    let right = left + width;
+    // Bottom-aligned with the Old School cluster's pivot line (1068):
+    // the styles sit at the same height whichever is picked.
+    let top = 1068.0_f32 - height;
+    let bottom = top + height;
+    let panel = [4, 7, 11, 229];
+    let edge = [70, 83, 91, 160];
+    let muted = [142, 157, 165, 215];
+    let dim = [65, 77, 85, 200];
+    let accent_soft = [accent[0], accent[1], accent[2], 170];
+
+    // Real rounded-glass silhouette in one primitive: the crossed
+    // rectangles and corner disks it replaces overlapped, and their
+    // semi-transparent fill darkened every zone they doubly covered.
+    cmds.push(Cmd::RoundRect {
+        x: left,
+        y: top,
+        w: width,
+        h: height,
+        radius,
+        colour: panel,
+    });
+
+    // Fine perimeter follows the same rounded corners without boxing the data.
+    for (corner, start_angle) in [
+        ((left + radius, top + radius), std::f32::consts::PI),
+        ((right - radius, top + radius), 1.5 * std::f32::consts::PI),
+        ((right - radius, bottom - radius), 0.0),
+        ((left + radius, bottom - radius), 0.5 * std::f32::consts::PI),
+    ] {
+        let mut previous = None;
+        for step in 0..=8 {
+            let angle = start_angle + std::f32::consts::FRAC_PI_2 * step as f32 / 8.0;
+            let point = (
+                corner.0 + angle.cos() * radius,
+                corner.1 + angle.sin() * radius,
+            );
+            if let Some((x1, y1)) = previous {
+                cmds.push(Cmd::Line {
+                    x1,
+                    y1,
+                    x2: point.0,
+                    y2: point.1,
+                    width: 1.0,
+                    colour: edge,
+                });
+            }
+            previous = Some(point);
+        }
+    }
+    cmds.extend([
+        Cmd::Line {
+            x1: left + radius,
+            y1: top,
+            x2: right - radius,
+            y2: top,
+            width: 1.0,
+            colour: accent_soft,
+        },
+        Cmd::Line {
+            x1: right,
+            y1: top + radius,
+            x2: right,
+            y2: bottom - radius,
+            width: 1.0,
+            colour: edge,
+        },
+        Cmd::Line {
+            x1: right - radius,
+            y1: bottom,
+            x2: left + radius,
+            y2: bottom,
+            width: 1.0,
+            colour: edge,
+        },
+        Cmd::Line {
+            x1: left,
+            y1: bottom - radius,
+            x2: left,
+            y2: top + radius,
+            width: 1.0,
+            colour: edge,
+        },
+    ]);
+
+    // One continuous curved RPM arc, with fine radial marks and live progress.
+    let p0 = (left + 28.0, top + 92.9);
+    let p1 = (left + 82.0, top + 37.0);
+    let p2 = (left + 224.0, top + 17.2);
+    let p3 = (left + 350.0, top + 29.2);
+    let arc_point = |t: f32| {
+        let u = 1.0 - t;
+        (
+            u * u * u * p0.0 + 3.0 * u * u * t * p1.0 + 3.0 * u * t * t * p2.0 + t * t * t * p3.0,
+            u * u * u * p0.1 + 3.0 * u * u * t * p1.1 + 3.0 * u * t * t * p2.1 + t * t * t * p3.1,
+        )
+    };
+    let arc_tangent = |t: f32| {
+        let u = 1.0 - t;
+        (
+            3.0 * u * u * (p1.0 - p0.0) + 6.0 * u * t * (p2.0 - p1.0) + 3.0 * t * t * (p3.0 - p2.0),
+            3.0 * u * u * (p1.1 - p0.1) + 6.0 * u * t * (p2.1 - p1.1) + 3.0 * t * t * (p3.1 - p2.1),
+        )
+    };
+    let scale_top = (rpm_top.unwrap_or(9000.0) / 1000.0)
+        .ceil()
+        .clamp(4.0, 20.0);
+    let tick_count = scale_top as usize;
+    let arc_fill = if complete {
+        if rpm.is_some() { rpm_fill } else { 0.0 }
+    } else {
+        speed_fill
+    }
+    .clamp(0.0, 1.0);
+    let steps = 48;
+    let mut previous = arc_point(0.0);
+    for step in 1..=steps {
+        let t = step as f32 / steps as f32;
+        let point = arc_point(t);
+        let colour = if complete && t <= arc_fill {
+            accent
+        } else {
+            [54, 67, 76, 235]
+        };
+        cmds.push(Cmd::Line {
+            x1: previous.0,
+            y1: previous.1,
+            x2: point.0,
+            y2: point.1,
+            width: 1.8,
+            colour,
+        });
+        previous = point;
+    }
+    if complete {
+        for tick in 1..=tick_count {
+            let t = tick as f32 / tick_count as f32;
+            let point = arc_point(t);
+            let tangent = arc_tangent(t);
+            let length = (tangent.0 * tangent.0 + tangent.1 * tangent.1).sqrt().max(0.001);
+            let nx = tangent.1 / length;
+            let ny = -tangent.0 / length;
+            let major_len = if tick % 2 == 0 { 8.0 } else { 5.0 };
+            cmds.push(Cmd::Line {
+                x1: point.0,
+                y1: point.1,
+                x2: point.0 + nx * major_len,
+                y2: point.1 + ny * major_len,
+                width: if tick % 2 == 0 { 1.2 } else { 0.8 },
+                colour: if t <= arc_fill { accent_soft } else { muted },
+            });
+            let label = tick.to_string();
+            let label_size = 8.0;
+            let label_w = text_w(&label, label_size);
+            cmds.push(Cmd::Text {
+                x: point.0 + nx * 13.0 - label_w / 2.0,
+                y: point.1 + ny * 13.0 - 4.0,
+                text: label,
+                size: label_size,
+                colour: if tick == tick_count { accent_soft } else { muted },
+            });
+        }
+        cmds.push(Cmd::Text {
+            x: left + 63.0,
+            y: top + 24.9,
+            text: "x1000".into(),
+            size: 7.0,
+            colour: muted,
+        });
+    }
+
+    // Small gear selector at the lower left. Only the live R/N/D state lights.
+    if complete {
+        let selector_y = top + 100.6;
+        let selector_x = left + 12.0;
+        let selector = gear.map(|value| {
+            if value == 0 { 0 } else if value < 0 { 1 } else { 2 }
+        });
+        for (index, label) in ["R", "N", "D"].into_iter().enumerate() {
+            let x = selector_x + index as f32 * 19.0;
+            let active = selector == Some(index);
+            if active {
+                // One stadium in a single primitive: at this fill's low
+                // alpha the rect-and-caps assembly's overlap was nearly
+                // twice as opaque as the rest of the pill.
+                cmds.push(Cmd::RoundRect {
+                    x,
+                    y: selector_y - 2.0,
+                    w: 15.0,
+                    h: 14.0,
+                    radius: 6.0,
+                    colour: [accent[0], accent[1], accent[2], 48],
+                });
+            }
+            let label_size = 8.0;
+            let label_w = text_w(label, label_size);
+            cmds.push(Cmd::Text {
+                x: x + 7.5 - label_w / 2.0,
+                y: selector_y,
+                text: label.into(),
+                size: label_size,
+                colour: if active { accent } else { muted },
+            });
+        }
+        let numeric_animation = gear_animation.filter(|(from, to, _, _)| {
+            from.parse::<u8>().is_ok() || to.parse::<u8>().is_ok()
+        });
+        if let Some((from, to, p, direction)) = numeric_animation {
+            let eased = gear_roll_ease(p);
+            let centre_y = top + 96.3;
+            for (label, y, alpha) in [
+                (from, centre_y + direction * eased * 4.0, (1.0 - eased) * 255.0),
+                (to, centre_y - direction * (1.0 - eased) * 4.0, eased * 255.0),
+            ] {
+                let label_w = text_w(label, 12.0);
+                cmds.push(Cmd::Text {
+                    x: left + 76.0 - label_w / 2.0,
+                    y,
+                    text: label.into(),
+                    size: 12.0,
+                    colour: [text_colour[0], text_colour[1], text_colour[2], alpha as u8],
+                });
+            }
+        } else if let Some(value) = gear.filter(|value| *value > 0 && *value != crate::game::SPEEDO_GEAR_DRIVE) {
+            let gear_text = value.to_string();
+            let gear_w = text_w(&gear_text, 12.0);
+            cmds.push(Cmd::Text {
+                x: left + 76.0 - gear_w / 2.0,
+                y: top + 96.3,
+                text: gear_text,
+                size: 12.0,
+                colour: text_colour,
+            });
+        }
+
+        // The live RPM sits above two genuine vehicle limits; no inferred
+        // temperature, fuel range or pressure values are added to the display.
+        let rpm_text = rpm.map_or("--".into(), |value| format!("{value:.0}"));
+        let rpm_w = text_w(&rpm_text, 17.0);
+        cmds.push(Cmd::Text {
+            x: right - 14.0 - rpm_w,
+            y: top + 6.9,
+            text: rpm_text,
+            size: 17.0,
+            colour: text_colour,
+        });
+        let rpm_label_w = text_w("RPM", 7.0);
+        cmds.push(Cmd::Text {
+            x: right - 14.0 - rpm_label_w,
+            y: top + 23.2,
+            text: "RPM".into(),
+            size: 7.0,
+            colour: muted,
+        });
+
+        let divider_x = right - 96.0;
+        cmds.push(Cmd::Line {
+            x1: divider_x,
+            y1: top + 47.3,
+            x2: divider_x,
+            y2: top + 113.5,
+            width: 1.0,
+            colour: dim,
+        });
+        let info_x = divider_x + 10.0;
+        let max_speed = if units == "MPH" {
+            top_kmh / 1.609_344
+        } else {
+            top_kmh
+        };
+        let max_speed_value = format!("{max_speed:.0} {units}");
+        cmds.push(Cmd::Circle {
+            x: info_x + 2.0,
+            y: top + 59.3,
+            radius: 1.6,
+            width: 0.0,
+            colour: accent_soft,
+        });
+        cmds.push(Cmd::Text {
+            x: info_x + 7.0,
+            y: top + 53.3,
+            text: crate::lang::tr("MAX SPEED").into(),
+            size: 7.0,
+            colour: muted,
+        });
+        cmds.push(Cmd::Text {
+            x: info_x + 7.0,
+            y: top + 62.8,
+            text: max_speed_value,
+            size: 9.0,
+            colour: text_colour,
+        });
+
+        let rpm_limit = rpm_top.map_or("-- RPM".into(), |value| format!("{value:.0} RPM"));
+        cmds.push(Cmd::Circle {
+            x: info_x + 2.0,
+            y: top + 89.4,
+            radius: 1.6,
+            width: 0.0,
+            colour: accent_soft,
+        });
+        cmds.push(Cmd::Text {
+            x: info_x + 7.0,
+            y: top + 83.4,
+            text: crate::lang::tr("RPM LIMIT").into(),
+            size: 7.0,
+            colour: muted,
+        });
+        cmds.push(Cmd::Text {
+            x: info_x + 7.0,
+            y: top + 92.9,
+            text: rpm_limit,
+            size: 9.0,
+            colour: text_colour,
+        });
+    }
+
+    // Digital speed sits under the arc with its unit immediately above it.
+    let unit_size = 8.0;
+    let unit_w = text_w(units, unit_size);
+    cmds.push(Cmd::Text {
+        x: cx - unit_w / 2.0,
+        y: top + 55.9,
+        text: units.into(),
+        size: unit_size,
+        colour: muted,
+    });
+    let speed_size = 55.0;
+    let speed_w = text_w(speed_text, speed_size);
+    cmds.push(Cmd::Text {
+        x: cx - speed_w / 2.0,
+        // Measured on the real font: at this size the digits' ink spans
+        // y+20 to y+60 — placed here it lands inside the panel, clear
+        // of the lower sweep, not across the frame as a plain
+        // compression of the offsets put it.
+        y: top + 54.0,
+        text: speed_text.into(),
+        size: speed_size,
+        colour: text_colour,
+    });
+
+    // A very shallow lower sweep echoes the bezel curve from the reference.
+    let sweep_left = left + 112.0;
+    let sweep_right = right - 112.0;
+    let sweep_width = sweep_right - sweep_left;
+    let mut previous = (sweep_left, top + 118.7);
+    for step in 1..=24 {
+        let t = step as f32 / 24.0;
+        let point = (sweep_left + sweep_width * t, top + 118.7 + 3.0 * (std::f32::consts::PI * t).sin());
+        cmds.push(Cmd::Line {
+            x1: previous.0,
+            y1: previous.1,
+            x2: point.0,
+            y2: point.1,
+            width: 1.0,
+            colour: [177, 190, 195, 115],
+        });
+        previous = point;
+    }
+}/// One Old School analogue dial: layered bezel, numbered graduations, digital
+/// readout and a fine animated needle. Coordinates use the 1920x1080 HUD space.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn gauge_cmds(
+    cmds: &mut Vec<crate::overlay::Cmd>,
+    cx: f32,
+    pivot_y: f32,
+    radius: f32,
+    fill: f32,
+    divisions: usize,
+    major_every: usize,
+    max_value: f32,
+    value: String,
+    units: String,
+    tremble: f32,
+    accent: [u8; 4],
+    text_colour: [u8; 4],
+) {
+    use crate::overlay::Cmd;
+    let fill = fill.clamp(0.0, 1.0);
+    cmds.push(Cmd::SemiCircle {
+        x: cx,
+        y: pivot_y,
+        radius: radius + 19.0,
+        colour: [7, 11, 16, 215],
+    });
+    let point = |f: f32, r: f32| {
+        let angle = std::f32::consts::PI * (1.0 - f);
+        (cx + angle.cos() * r, pivot_y - angle.sin() * r)
+    };
+    const ARC_STEPS: usize = 96;
+
+    // A soft outer metal rim, the lit scale and a recessed inner hairline.
+    for i in 0..ARC_STEPS {
+        let a = i as f32 / ARC_STEPS as f32;
+        let b = (i + 1) as f32 / ARC_STEPS as f32;
+        let (x1, y1) = point(a, radius + 15.0);
+        let (x2, y2) = point(b, radius + 15.0);
+        cmds.push(Cmd::Line { x1, y1, x2, y2, width: 1.0, colour: [117, 132, 140, 150] });
+
+        let (x1, y1) = point(a, radius);
+        let (x2, y2) = point(b, radius);
+        let colour = if b <= fill {
+            speedo_heat_colour(accent, (a + b) * 0.5)
+        } else {
+            [49, 62, 71, 225]
+        };
+        cmds.push(Cmd::Line { x1, y1, x2, y2, width: 3.5, colour });
+
+        let (x1, y1) = point(a, radius - 10.0);
+        let (x2, y2) = point(b, radius - 10.0);
+        cmds.push(Cmd::Line { x1, y1, x2, y2, width: 0.8, colour: [55, 69, 78, 155] });
+    }
+
+    let divisions = divisions.max(1);
+    let major_every = major_every.max(1);
+    let scale_max = if max_value.is_finite() && max_value > 0.0 { max_value } else { 1.0 };
+    for i in 0..=divisions {
+        let f = i as f32 / divisions as f32;
+        let major = i.is_multiple_of(major_every) || i == divisions;
+        let (x1, y1) = point(f, radius + if major { 15.0 } else { 12.0 });
+        let (x2, y2) = point(f, radius - if major { 2.0 } else { -4.0 });
+        cmds.push(Cmd::Line {
+            x1,
+            y1,
+            x2,
+            y2,
+            width: if major { 1.8 } else { 1.0 },
+            colour: if major { [223, 231, 234, 245] } else { [139, 155, 163, 205] },
+        });
+
+        if major && i > 0 && i < divisions {
+            let label = format!("{:.0}", scale_max * f);
+            let label_size = (radius * 0.105).clamp(8.0, 9.5);
+            let label_w = text_w(&label, label_size);
+            let (label_x, label_y) = point(f, radius + 27.0);
+            cmds.push(Cmd::Text {
+                x: label_x - label_w / 2.0,
+                y: label_y - label_size / 2.0,
+                text: label,
+                size: label_size,
+                colour: [183, 197, 203, 225],
+            });
+        }
+    }
+
+    // The needle is layered under the readout so the measured value stays crisp.
+    let needle_angle = std::f32::consts::PI * (1.0 - fill) + tremble;
+    let (sin, cos) = needle_angle.sin_cos();
+    let tip_x = cx + cos * (radius - 12.0);
+    let tip_y = pivot_y - sin * (radius - 12.0);
+    cmds.push(Cmd::Line { x1: cx, y1: pivot_y, x2: tip_x, y2: tip_y, width: 4.2, colour: [3, 6, 10, 235] });
+    cmds.push(Cmd::Line { x1: cx, y1: pivot_y, x2: tip_x, y2: tip_y, width: 2.1, colour: accent });
+    cmds.push(Cmd::Circle { x: tip_x, y: tip_y, radius: 2.2, width: 0.0, colour: accent });
+
+    let value_size = (radius * 0.36).clamp(26.0, 34.0);
+    let value_w = text_w(&value, value_size);
+    cmds.push(Cmd::Text {
+        x: cx - value_w / 2.0,
+        y: pivot_y - radius * 0.78,
+        text: value,
+        size: value_size,
+        colour: text_colour,
+    });
+    let unit_size = (radius * 0.15).max(10.0);
+    let unit_w = text_w(&units, unit_size);
+    cmds.push(Cmd::Text {
+        x: cx - unit_w / 2.0,
+        y: pivot_y - radius * 0.39,
+        text: units,
+        size: unit_size,
+        colour: [text_colour[0], text_colour[1], text_colour[2], 190],
+    });
+
+    // A metal hub with a small colour core completes the analogue face.
+    cmds.push(Cmd::Circle { x: cx, y: pivot_y, radius: 8.5, width: 1.4, colour: [205, 216, 221, 235] });
+    cmds.push(Cmd::Circle { x: cx, y: pivot_y, radius: 5.2, width: 0.0, colour: [10, 15, 20, 255] });
+    cmds.push(Cmd::Circle { x: cx, y: pivot_y, radius: 2.4, width: 0.0, colour: accent });
+}
+/// `text`'s width in 1080-line units at `size`, measured on the body
+/// glyph atlas (built once per pixel size, then cached).
+#[cfg(windows)]
+fn text_w(text: &str, size: f32) -> f32 {
+    use crate::font::{Atlas, Face};
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static ATLASES: Mutex<Option<HashMap<u32, Atlas>>> = Mutex::new(None);
+    let scale = (height() as f32 / 1080.0).clamp(0.25, 8.0);
+    let px = (size.clamp(6.0, 200.0) * scale).round().max(6.0) as u32;
+    let mut atlases = ATLASES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = atlases.get_or_insert_with(HashMap::new);
+    let atlas = map
+        .entry(px)
+        .or_insert_with(|| system_fonts().atlas(Face::Body, px));
+    atlas.measure(text) as f32 / scale
+}
+
+/// The big diagnostic readout: components once, the live shares, the
+/// console/build (once ever), the picture's treatment, the GPU's counters
+/// and the panel's own cost — sections of `label | value` rows sized to
+/// their content, from the wire and this machine's own queries, at the
+/// HUD thread's twice-a-second tick and nothing more.
+#[cfg(windows)]
+fn details_panel(cmds: &mut Vec<crate::overlay::Cmd>, wire: Option<&crate::probe::Wire>) {
+    let p0 = Instant::now();
+    let comp = crate::sysinfo::components();
+    let env = |key: &str| {
+        std::env::var(key)
+            .ok()
+            .filter(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("off"))
+    };
+    let mut sections: Vec<Vec<(String, String)>> = Vec::new();
+
+    // Section 1 — the machine's components (once).
+    let mut s = Vec::new();
+    if !comp.cpu_name.is_empty() {
+        s.push((
+            "CPU".into(),
+            format!("{} - {}c", comp.cpu_name, comp.cpu_cores),
+        ));
+    }
+    if !comp.gpu_name.is_empty() {
+        s.push((
+            "GPU".into(),
+            if comp.gpu_vram_gb > 0.0 {
+                format!("{} - {:.0} GB", comp.gpu_name, comp.gpu_vram_gb)
+            } else {
+                comp.gpu_name.clone()
+            },
+        ));
+    }
+    if comp.ram_total_gb > 0.0 {
+        let kind = if comp.ram_kind.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", comp.ram_kind)
+        };
+        let mts = if comp.ram_mts != 0 {
+            format!(" {} MT/s", comp.ram_mts)
+        } else {
+            String::new()
+        };
+        s.push((
+            "RAM".into(),
+            format!("{:.0} GB{}{}", comp.ram_total_gb, kind, mts),
+        ));
+    }
+    sections.push(s);
+
+    // Section 2 — the live shares (per tick).
+    let mut s = vec![(crate::lang::tr("CPU load").to_owned(), format!("{:.0} %", cpu_percent()))];
+    s.push((
+        crate::lang::tr("GPU 3D render").into(),
+        crate::sysinfo::gpu3d_percent()
+            .map(|v| format!("{v:.0} %"))
+            .unwrap_or_else(|| "-".into()),
+    ));
+    let used_gb = crate::sysinfo::gpu_vram_used_gb();
+    let vram = if let Some(w) = wire {
+        if w.vram_budget_gb > 0.0 {
+            format!("{:.1} / {:.1} GB", w.vram_used_gb, w.vram_budget_gb)
+        } else if let Some(u) = used_gb {
+            match comp.gpu_vram_gb {
+                g if g > 0.0 => format!("{u:.1} / {g:.0} GB"),
+                _ => format!("{u:.1} GB"),
+            }
+        } else if comp.gpu_vram_gb > 0.0 {
+            format!("- / {:.0} GB", comp.gpu_vram_gb)
+        } else {
+            "-".into()
+        }
+    } else if let Some(u) = used_gb {
+        match comp.gpu_vram_gb {
+            g if g > 0.0 => format!("{u:.1} / {g:.0} GB"),
+            _ => format!("{u:.1} GB"),
+        }
+    } else if comp.gpu_vram_gb > 0.0 {
+        format!("- / {:.0} GB", comp.gpu_vram_gb)
+    } else {
+        "-".into()
+    };
+    s.push((crate::lang::tr("GPU VRAM").into(), vram));
+    let (ram_used, ram_total) = system_ram_gb();
+    s.push((
+        crate::lang::tr("RAM used").into(),
+        if ram_total > 0.0 {
+            format!("{ram_used:.1} / {ram_total:.1} GB")
+        } else {
+            "-".into()
+        },
+    ));
+    sections.push(s);
+
+    // Section 3 — console and build: once ever. The console comes from
+    // the wire's producer when there is one, else the game's saved
+    // settings file, else the engine's own environment variable.
+    let mut s = Vec::new();
+    let console = wire
+        .and_then(|w| w.console())
+        .or_else(|| {
+            game_setting("VICTORY_MENU_CONSOLE").map(|v| match v.as_str() {
+                "series-s" => "Series S".to_owned(),
+                "series-x" => "Series X".to_owned(),
+                _ => v,
+            })
+        })
+        .or_else(|| env("VICTORY_CONSOLE"))
+        .unwrap_or_else(|| "-".into());
+    s.push((crate::lang::tr("Console").into(), console));
+    if let Some(build) = crate::game::title_build() {
+        s.push((crate::lang::tr("Build").into(), build));
+    }
+    sections.push(s);
+
+    // Section 4 — misc: the window's size and the trainer's own logs.
+    let mut s = Vec::new();
+    let window = output_size();
+    s.push((
+        crate::lang::tr("Window res").into(),
+        window
+            .map(|(a, b)| format!("{a}x{b}"))
+            .unwrap_or_else(|| "-".into()),
+    ));
+    sections.push(s);
+
+    // Section 6 — the panel's own cost, timed as it was built.
+    sections.push(vec![(
+        crate::lang::tr("Panel").into(),
+        format!("{:.1} ms", p0.elapsed().as_secs_f32() * 1e3),
+    )]);
+
+    panel_frame(cmds, crate::lang::tr("viseSOR Details"), &sections);
+}
+
+/// What the Trainer Perf panel reads, kept from one tick to the next.
+#[cfg(windows)]
+#[derive(Default)]
+struct PerfFeed {
+    history: std::collections::VecDeque<u64>,
+    /// The frame count at the last reading, and when.
+    frames: Option<(u64, Instant)>,
+}
+
+#[cfg(windows)]
+impl PerfFeed {
+    fn read(&mut self, now: Instant) -> crate::perf::Reading {
+        use crate::perf::{HISTORY, Status};
+        let count = crate::game::frames();
+        let fps = self.frames.and_then(|(before, at)| {
+            let secs = now.duration_since(at).as_secs_f32();
+            (secs > 0.1 && count > before).then(|| (count - before) as f32 / secs)
+        });
+        // The first reading: the other threads' times since the start are
+        // thrown away, the panel shows what happens while it is up.
+        let lanes = crate::perf::drain_lanes();
+        let lanes = if self.frames.is_some() { lanes } else { Default::default() };
+        self.frames = Some((count, now));
+        let frame = crate::game::trainer_cost();
+        while self.history.len() >= HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(frame.0);
+        crate::perf::Reading {
+            status: if game_side_failed() || crate::game::broken() {
+                Status::Stopped
+            } else if waiting_activation() || !world_reached() {
+                Status::Waiting
+            } else {
+                Status::Active
+            },
+            frame,
+            regions: crate::game::trainer_cost_regions(),
+            lanes,
+            fps,
+            history: self.history.iter().copied().collect(),
+            logs: crate::settings::logs_on(),
+            errors: crate::perf::ERRORS.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// The details panel's frame: a violet header band, the label/value rows
+/// and the section separators, sized to the widest text on the real glyph
+/// atlas.
+fn panel_frame(
+    cmds: &mut Vec<crate::overlay::Cmd>,
+    title: &str,
+    sections: &[Vec<(String, String)>],
+) {
+    use crate::overlay::Cmd;
+    let pad = 14.0;
+    let gap = 22.0;
+    let line = 21.0;
+    let mut label_w = 0.0f32;
+    let mut value_w = 0.0f32;
+    for section in sections {
+        for (label, value) in section {
+            label_w = label_w.max(text_w(label, 14.0));
+            value_w = value_w.max(text_w(value, 14.0));
+        }
+    }
+    let title_w = text_w(title, 15.0) * 1.15;
+    let w = (pad + label_w + gap + value_w + pad).max(20.0 + title_w);
+    let x = 24.0;
+    let value_x = x + pad + label_w + gap;
+    let inner_w = w - 2.0 * pad;
+    let rows: usize = sections.iter().map(Vec::len).sum();
+    let seps = sections.len().saturating_sub(1) as f32;
+    let h = 38.0 + line * rows as f32 + 19.0 * seps + 12.0;
+
+    let mut y = 160.0;
+    cmds.push(Cmd::Rect {
+        x,
+        y,
+        w,
+        h,
+        colour: [10, 8, 16, 150],
+    });
+    // GTA6 violet header band.
+    cmds.push(Cmd::Rect {
+        x,
+        y,
+        w,
+        h: 30.0,
+        colour: [88, 36, 150, 190],
+    });
+    cmds.push(Cmd::Text {
+        x: x + 12.0,
+        y: y + 7.0,
+        text: title.into(),
+        size: 15.0,
+        colour: [255, 220, 190, 255],
+    });
+    y += 38.0;
+    for (si, section) in sections.iter().enumerate() {
+        for (label, value) in section {
+            row(cmds, x + pad, y, value_x, label, value);
+            y += line;
+        }
+        if si + 1 < sections.len() {
+            y += 6.0;
+            separator(cmds, x + pad, y, inner_w);
+            y += 13.0;
+        }
+    }
+}
+
+/// The first time the menu opens it says how to open it next time; a
+/// marker in the actions folder keeps the note to once, ever.
+fn welcome_once(menu: &mut crate::model::Menu) {
+    let marker = crate::settings::dir().join("welcomed");
+    if marker.exists() {
+        return;
+    }
+    if let Some(dir) = marker.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if std::fs::write(&marker, b"seen").is_ok() {
+        menu.set_notice(Some(crate::lang::tr("F8 - or RB + A - trainer").into()));
+    }
+}
+
+/// The menu, its backend and the fonts at the scale painted last.
+pub struct App {
+    pub menu: Menu,
+    pub backend: CptnTrainer,
+    fonts: Option<Fonts>,
+    source: Box<dyn FontSource + Send>,
+    last: Option<(View, f32, u32)>,
+    painted_at: Option<Instant>,
+    /// What the New PC mouse hovers (the sidebar, the back button, the
+    /// page arrows — the parts the view does not carry): a change
+    /// repaints.
+    hover: u32,
+    /// The generation of the Lua mods' pages the menu was made from.
+    mods_seen: u64,
+    /// The draw lists' painter (Nexus, Horizon), made at its first picture.
+    nova: Option<crate::overlay::Painter>,
+}
+
+impl App {
+    pub fn new(source: Box<dyn FontSource + Send>) -> App {
+        // The menu's tongue first: the pages build translated.
+        #[cfg(not(test))]
+        {
+            let saved = crate::settings::Settings::load();
+            if let Some(key) = saved.text("menu.language") {
+                crate::lang::set_index(crate::lang::from_key(key));
+            }
+            if let Some(word) = saved.text("menu.keyboard")
+                && let Some(i) = knobs::KEYBOARD_KEYS.iter().position(|&k| k == word)
+            {
+                knobs::set_keyboard(i);
+            }
+        }
+        #[allow(unused_mut)]
+        let mut menu = Menu::new(pages_with_mods(), VISIBLE);
+        // The favourites the settings file kept (not under `cargo test`).
+        #[cfg(not(test))]
+        {
+            let saved = crate::settings::Settings::load();
+            menu.set_order(&saved.strings("menu.order"));
+            let favourites = saved.strings("menu.favourites");
+            let recent = saved.strings("menu.recent");
+            if !recent.is_empty() {
+                menu.set_recent(&recent.iter().map(String::as_str).collect::<Vec<_>>());
+            }
+            if !favourites.is_empty() {
+                menu.set_favourites(&favourites.iter().map(String::as_str).collect::<Vec<_>>());
+            }
+        }
+        App {
+            mods_seen: crate::mods::generation(),
+            menu,
+            backend: CptnTrainer::new(Box::new(Player::default())),
+            fonts: None,
+            source,
+            last: None,
+            painted_at: None,
+            hover: 0,
+            nova: None,
+        }
+    }
+
+    /// Gives the menu the room of the layout picked.
+    pub fn fit_layout(&mut self) {
+        let band = knobs::band_layout();
+        if band {
+            self.menu.set_tiles(None);
+            self.menu.set_view(crate::horizon::ROWS, Some(crate::horizon::GRID));
+            self.menu.set_band(true);
+            return;
+        }
+        self.menu.set_band(false);
+        if knobs::visesor_layout() {
+            self.menu.set_tiles(None);
+            self.menu.set_view(crate::vicex::ROWS, None);
+        } else if knobs::nova_layout() {
+            self.menu.set_view(crate::nova::rows(), Some(crate::nova::GRID));
+            self.menu.set_tiles(Some(crate::nova::tiles()));
+        } else {
+            self.menu.set_tiles(None);
+            self.menu.set_view(VISIBLE, None);
+        }
+    }
+
+    /// Takes in the Lua mods' pages if they changed; whether they did.
+    pub fn refresh_mods(&mut self) -> bool {
+        let now = crate::mods::generation();
+        if now == self.mods_seen {
+            return false;
+        }
+        self.mods_seen = now;
+        self.menu.replace_pages(pages_with_mods(), MODS + 1);
+        true
+    }
+
+    /// Applies `input`; whether something changed.
+    pub fn save_debug_report(&mut self) -> String {
+        let v = self.menu.view(&self.backend);
+        let t = crate::vicex::current_theme();
+        let active_toggles: Vec<String> = self.menu.active_toggle_labels(&self.backend);
+        let recent_items: Vec<String> = self.menu.recent_labels();
+        let snap = crate::debug_report::Snapshot {
+            active_page: v.caption.clone(),
+            breadcrumbs: if v.crumbs.is_empty() { v.caption.clone() } else { v.crumbs.join(" > ") },
+            layout: if knobs::visesor_layout() { "viseSOR".into() } else { format!("legacy({})", knobs::ui_look()[0]) },
+            theme_preset: crate::vicex::PRESET_NAMES.get(t.preset).copied().unwrap_or("Custom").into(),
+            category_tint: t.category_tint,
+            icon_style: crate::vicex::ICON_STYLE_NAMES.get(t.icon_style).copied().unwrap_or("Colorful").into(),
+            scale: [0.8, 1.0, 1.2].get(knobs::ui_look()[4]).copied().unwrap_or(1.0),
+            opacity: [1.0, 0.9, 0.8, 0.7].get(knobs::ui_look()[5]).copied().unwrap_or(1.0),
+            language: crate::lang::key().into(),
+            active_toggles,
+            recent_items,
+            skeleton: crate::skeleton::diagnostics(),
+            aimbot: crate::aimbot::diagnostics(),
+            teleport: crate::game::teleport_diagnostics(),
+        };
+        match crate::debug_report::save_report(&snap) {
+            Ok(p) => {
+                let shown = crate::debug_report::sanitize(&p.display().to_string());
+                let msg = format!("Debug report saved: {shown}");
+                crate::debug_report::record_event("report", &msg);
+                self.menu.set_notice(Some(msg.clone()));
+                msg
+            }
+            Err(e) => {
+                let msg = format!("Debug report failed: {e}");
+                crate::debug_report::record_event("error", &msg);
+                self.menu.set_notice(Some(msg.clone()));
+                msg
+            }
+        }
+    }
+
+    pub fn handle(&mut self, input: Input) -> bool {
+        self.fit_layout();
+        let was_open = self.menu.is_open();
+        let changed = self.menu.handle(input, &mut self.backend);
+        let adjusting = self.menu.is_open()
+            && self.menu.selected().is_some_and(|i| i.id == "weapons.aimbot_fov");
+        crate::skeleton::set_fov_preview(adjusting);
+        if crate::debug_report::take_save_request() {
+            self.save_debug_report();
+            return true;
+        }
+        if !was_open && self.menu.is_open() && knobs::visesor_layout() && self.menu.depth() == 0 {
+            self.menu.mouse_category(0, &mut self.backend);
+        }
+        changed
+    }
+
+    /// The Horizon layout's next or previous tab; whether it moved.
+    pub fn band_step(&mut self, forward: bool) -> bool {
+        self.fit_layout();
+        self.menu.band_step(forward)
+    }
+
+    /// A new picture if the view or the scale changed since the last.
+    pub fn repaint(&mut self, scale: f32) -> Option<Layers> {
+        self.fit_layout();
+        let view = self.menu.view(&self.backend);
+        // The New PC picture still moving paints again though nothing changed.
+        if !(knobs::pc_layout() && crate::paint::pc_animating())
+            && !(knobs::band_layout() && crate::horizon::animating())
+            && !(knobs::visesor_layout() && crate::vicex::animating())
+            && self
+                .last
+                .as_ref()
+                .is_some_and(|(v, s, h)| *v == view && *s == scale && *h == self.hover)
+        {
+            return None;
+        }
+        let _clock = crate::perf::clock(crate::perf::Lane::Menu);
+        let layers = if knobs::visesor_layout() {
+            let painter = self
+                .nova
+                .get_or_insert_with(|| crate::overlay::Painter::new(system_fonts()));
+            crate::vicex::paint_with(&view, painter, scale, &crate::vicex::current_theme(), self.hover)?
+        } else if knobs::nova_layout() {
+            let painter = self
+                .nova
+                .get_or_insert_with(|| crate::overlay::Painter::new(system_fonts()));
+            crate::nova::paint(&view, painter, scale)?
+        } else if knobs::band_layout() {
+            let painter = self
+                .nova
+                .get_or_insert_with(|| crate::overlay::Painter::new(system_fonts()));
+            crate::horizon::paint(&view, painter, scale)?
+        } else {
+            if self.fonts.as_ref().is_none_or(|f| f.scale != scale) {
+                self.fonts = Some(Fonts::new(&*self.source, scale));
+            }
+            paint(&view, self.fonts.as_ref()?)
+        };
+        self.last = Some((view, scale, self.hover));
+        self.painted_at = Some(Instant::now());
+        Some(layers)
+    }
+}
+
+/// The system's fonts where there are, else the dot font.
+pub fn system_fonts() -> Box<dyn FontSource + Send> {
+    #[cfg(windows)]
+    return Box::new(crate::gdi::Gdi);
+    #[cfg(not(windows))]
+    Box::new(crate::font::Dots)
+}
+
+/// A picture of the menu after `inputs` (it is opened first), at `scale`:
+/// for previews.
+pub fn preview(inputs: &[Input], scale: f32) -> Layers {
+    let mut app = App::new(system_fonts());
+    app.handle(Input::Toggle);
+    for &i in inputs {
+        app.handle(i);
+    }
+    app.repaint(scale).expect("a first picture")
+}
+
+/// A diagnostic line in `CptnTrainer.log` (menu thread events),
+/// only while the Logs toggle is on.
+#[cfg(windows)]
+pub(crate) fn diag(line: &str) {
+    if crate::settings::logs_on() {
+        crate::logfile::line("menu: ", line);
+    }
+}
+
+/// Once per run: every `VICTORY_*` (and a few renderer-ish) variable of
+/// this process's environment, and the config-looking files next to the
+/// injected exe — the live sources the details panel can read, dumped so
+/// the log shows what is actually there.
+#[cfg(windows)]
+fn diag_env() {
+    let mut vars: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| {
+            let k = k.to_ascii_uppercase();
+            k.contains("CPTNTRAINER")
+                || k.contains("VICTORY")
+                || k.contains("DLSS")
+                || k.contains("FSR")
+                || k.contains("RES")
+        })
+        .collect();
+    vars.sort();
+    for (k, v) in vars {
+        diag(&format!("env {k}={v}"));
+    }
+    // The injected exe's own folder: config files the game may keep.
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    if let Some(dir) = exe.parent() {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().to_lowercase();
+                if [".ini", ".cfg", ".json", ".txt", ".yaml", ".toml"]
+                    .iter()
+                    .any(|ext| name.ends_with(ext))
+                {
+                    diag(&format!(
+                        "game dir file: {}",
+                        e.file_name().to_string_lossy()
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// The OS's name, version and build from the registry
+/// (`SOFTWARE\Microsoft\Windows NT\CurrentVersion`).
+#[cfg(windows)]
+fn os_version() -> String {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    };
+    let path: Vec<u16> = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let query = |key: windows_sys::Win32::System::Registry::HKEY, name: &str| -> String {
+        let name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut buf = [0u16; 128];
+        let mut len = (buf.len() * 2) as u32;
+        // SAFETY: plain registry queries on an open key.
+        unsafe {
+            if RegQueryValueExW(
+                key,
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut len,
+            ) != 0
+            {
+                return String::new();
+            }
+        }
+        let n = (len as usize / 2).min(buf.len());
+        String::from_utf16_lossy(&buf[..n])
+            .trim_matches('\0')
+            .trim()
+            .to_owned()
+    };
+    // SAFETY: opens the key read-only.
+    let mut key = std::ptr::null_mut();
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.as_ptr(), 0, KEY_READ, &mut key) } != 0 {
+        return String::new();
+    }
+    let product = query(key, "ProductName");
+    let display = query(key, "DisplayVersion");
+    let build = query(key, "CurrentBuild");
+    // SAFETY: closes the key opened above.
+    unsafe { RegCloseKey(key) };
+    let mut os = product;
+    if !display.is_empty() {
+        os.push(' ');
+        os.push_str(&display);
+    }
+    if !build.is_empty() {
+        os.push_str(&format!(" ({build})"));
+    }
+    os
+}
+
+/// Once per run: the machine's components for the log — the same
+/// figures the details panel shows, so every log carries what it ran on.
+#[cfg(windows)]
+fn diag_hw() {
+    let c = crate::sysinfo::components();
+    let mut parts = Vec::new();
+    let os = os_version();
+    if !os.is_empty() {
+        parts.push(os);
+    }
+    if !c.cpu_name.is_empty() {
+        parts.push(format!("CPU {} ({}c)", c.cpu_name, c.cpu_cores));
+    }
+    if !c.gpu_name.is_empty() {
+        parts.push(format!("GPU {} ({:.0} GB VRAM)", c.gpu_name, c.gpu_vram_gb));
+    }
+    if c.ram_total_gb > 0.0 {
+        let kind = if c.ram_kind.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", c.ram_kind)
+        };
+        let mts = if c.ram_mts != 0 {
+            format!(" {} MT/s", c.ram_mts)
+        } else {
+            String::new()
+        };
+        parts.push(format!(
+            "RAM {:.0} GB{}{} ({:.1} GB used)",
+            c.ram_total_gb, kind, mts, c.ram_used_gb
+        ));
+    }
+    if !parts.is_empty() {
+        diag(&format!("hw: {}", parts.join(" | ")));
+    }
+}
+
+/// The New PC layout's mouse: where it was, which buttons were down,
+/// and the slider row a drag holds.
+#[cfg(windows)]
+#[derive(Default)]
+struct PcMouse {
+    last: Option<(i32, i32)>,
+    left: bool,
+    right: bool,
+    middle: bool,
+    /// The slider row a drag holds, its id and the track position it shows.
+    drag: Option<(usize, &'static str, f64)>,
+    /// A Nova tile held down: its place, its id, where the press was.
+    held: Option<(usize, &'static str, i32, i32)>,
+    /// Whether the held tile has been pulled away (a drag, not a click).
+    pulled: bool,
+    /// A Nova window drag: the pointer and the panel's corner at the press.
+    moving: Option<((i32, i32), (f32, f32))>,
+}
+
+#[cfg(windows)]
+impl PcMouse {
+    /// Forgets everything: the menu closed or left the PC layout. A
+    /// drag cut short sends nothing. The physical button states stay
+    /// current, so a button already held outside does not become a fresh
+    /// click when the cursor comes back.
+    fn reset(&mut self, app: &mut App) {
+        if self.drag.is_some() {
+            app.menu.cancel_preview();
+        }
+        let left = Self::button(0, crate::input::VK_LBUTTON);
+        let right = Self::button(1, crate::input::VK_RBUTTON);
+        let middle = Self::button(2, 0x04);
+        if self.moving.is_some() {
+            if knobs::visesor_layout() {
+                crate::vicex::save_moved();
+            } else {
+                crate::nova::save_moved();
+            }
+        }
+        crate::nova::set_dragged(None);
+        *self = PcMouse {
+            left,
+            right,
+            middle,
+            ..PcMouse::default()
+        };
+        knobs::set_cursor(None);
+    }
+
+    /// The hook's view of a mouse button when it runs, else the key state.
+    fn button(bit: u8, vk: u8) -> bool {
+        knobs::ll_button(bit).unwrap_or_else(|| crate::poll::down(vk))
+    }
+
+    /// One sample: hover, clicks, drags and the wheel, answered on the
+    /// menu. Whether anything changed (a repaint is due).
+    fn step(&mut self, app: &mut App) -> bool {
+        use crate::input::{VK_LBUTTON, VK_RBUTTON};
+        use crate::model::PcHit;
+        app.fit_layout();
+        let visesor = knobs::visesor_layout();
+        let nova = knobs::nova_layout();
+        let size = if visesor {
+            crate::vicex::size()
+        } else if nova {
+            crate::nova::size()
+        } else {
+            crate::paint::pc_size()
+        };
+        let (Some(at), Some((sx, sy)), Some((w, h))) =
+            (knobs::menu_at(), crate::poll::cursor_pos(), size)
+        else {
+            knobs::set_cursor(None);
+            return false;
+        };
+        let (x, y) = (sx - at.0, sy - at.1);
+        let over = x >= 0 && y >= 0 && x < w && y < h;
+        knobs::set_cursor(over.then_some((x, y)));
+        let moved = self.last != Some((x, y));
+        self.last = Some((x, y));
+        // The hook's view first: the presses it keeps from the title
+        // never reach the key state.
+        let on_title = knobs::title_under_mouse();
+        let left = Self::button(0, VK_LBUTTON);
+        let right = Self::button(1, VK_RBUTTON);
+        let middle = Self::button(2, 0x04);
+        let pressed = on_title && left && !self.left;
+        let right_pressed = on_title && right && !self.right;
+        let middle_pressed = on_title && middle && !self.middle;
+        self.left = left;
+        self.right = right;
+        self.middle = middle;
+        let mut changed = false;
+        // The window follows the pointer while its header is held.
+        if let Some((from, corner)) = self.moving {
+            if left && visesor {
+                crate::vicex::move_to(corner, (sx - from.0, sy - from.1));
+            } else if left && nova {
+                crate::nova::move_to(corner, (sx - from.0, sy - from.1));
+            } else {
+                self.moving = None;
+                if visesor {
+                    crate::vicex::save_moved();
+                } else {
+                    crate::nova::save_moved();
+                }
+            }
+            knobs::take_wheel();
+            return false;
+        }
+        // A slider drag follows the mouse anywhere and only shows its
+        // number; letting go sends it, once.
+        if let Some((row, id, f)) = self.drag {
+            // The keyboard or the pad moved the page under the drag: it is
+            // dropped rather than set on whatever stands there now.
+            if app.menu.row_at(row).is_none_or(|(_, on)| on != id) {
+                self.drag = None;
+                changed |= app.menu.cancel_preview();
+            } else if !left {
+                self.drag = None;
+                changed |= app.menu.mouse_slider(row, f, &mut app.backend);
+            } else if moved
+                && let Some(f) = if visesor { crate::vicex::track(row, x) } else if nova { crate::nova::track(row, x) } else { crate::paint::pc_track(row, x) }
+            {
+                self.drag = Some((row, id, f));
+                changed |= app.menu.mouse_slider_preview(row, f);
+            }
+            knobs::take_wheel();
+            return changed;
+        }
+        let hit = if !over {
+            PcHit::Nothing
+        } else if visesor {
+            crate::vicex::hit(x, y)
+        } else if nova {
+            crate::nova::hit(x, y)
+        } else {
+            crate::paint::pc_hit(x, y)
+        };
+        // A held tile: pulled far enough it is dragged, else letting
+        // go is the click.
+        if let Some((from, id, px, py)) = self.held {
+            if !nova || !app.menu.is_open() {
+                self.held = None;
+                crate::nova::set_dragged(None);
+            } else if left {
+                self.pulled |= (x - px).abs() + (y - py).abs() > 12;
+                if self.pulled && moved {
+                    crate::nova::set_dragged(Some((id, x, y)));
+                    app.last = None;
+                    changed = true;
+                }
+                for _ in 0..knobs::take_wheel().unsigned_abs().min(10) {
+                    changed = true;
+                }
+                return changed;
+            } else {
+                self.held = None;
+                crate::nova::set_dragged(None);
+                app.last = None;
+                if let PcHit::Row(to) | PcHit::Slider(to, _) | PcHit::Step(to, _) = hit
+                    && let Some((to, on)) = app.menu.row_at(to)
+                {
+                    if self.pulled {
+                        // The page may have changed under a held tile
+                        // (Backspace): only the tile picked up is moved.
+                        if app.menu.id_at(from) == Some(id) {
+                            app.menu.move_item(from, to);
+                        }
+                    } else if on == id
+                        && let PcHit::Row(row) = hit
+                    {
+                        app.menu.mouse_click(row, &mut app.backend);
+                    }
+                }
+                return true;
+            }
+        }
+        let hover = match hit {
+            PcHit::Back => 1,
+            PcHit::Page(down) => 2 + u32::from(down),
+            PcHit::Rail(i) => 100 + i as u32,
+            PcHit::Search => 4,
+            PcHit::Favourites => 5,
+            PcHit::Recent => 8,
+            PcHit::OnNow => 9,
+            PcHit::Display => 10,
+            PcHit::FooterSelect => 11,
+            PcHit::Star => 6,
+            PcHit::Close => 7,
+            PcHit::Step(i, forward) => 200 + i as u32 * 2 + u32::from(forward),
+            _ => 0,
+        };
+        if hover != app.hover {
+            app.hover = hover;
+            changed = true;
+        }
+        if moved && let PcHit::Row(i) | PcHit::Slider(i, _) | PcHit::Step(i, _) = hit {
+            changed |= app.menu.mouse_hover(i);
+        }
+        if pressed && nova && let PcHit::Row(i) = hit
+            && let Some((at, id)) = app.menu.row_at(i)
+        {
+            self.held = Some((at, id, x, y));
+            self.pulled = false;
+        } else if pressed && visesor && hit == PcHit::Nothing && over && crate::vicex::in_header(x, y) {
+            self.moving = Some(((sx, sy), crate::vicex::origin()));
+        } else if pressed && nova && hit == PcHit::Nothing && over && crate::nova::in_header(x, y) {
+            self.moving = Some(((sx, sy), crate::nova::origin()));
+        } else if pressed {
+            changed |= match hit {
+                PcHit::Back => app.handle(Input::Back),
+                PcHit::Rail(i) => app.menu.mouse_category(i, &mut app.backend),
+                PcHit::Row(i) => app.menu.mouse_click(i, &mut app.backend),
+                PcHit::Slider(i, f) => {
+                    self.drag = app.menu.row_at(i).map(|(_, id)| (i, id, f));
+                    app.menu.mouse_slider_preview(i, f)
+                }
+                PcHit::Page(down) => app.menu.mouse_page(down),
+                PcHit::Search => app.menu.search_open(),
+                PcHit::Favourites => app.menu.mouse_favourites(),
+                PcHit::Recent => app.menu.mouse_recent(),
+                PcHit::OnNow => app.menu.mouse_on_now(&app.backend),
+                PcHit::Display => app.menu.mouse_display(),
+                PcHit::Keybinds => app.menu.mouse_keybinds(),
+                PcHit::Bind => app.menu.start_bind_capture(&app.backend),
+                PcHit::BindReplace => app.menu.bind_capture_confirm_replace(),
+                PcHit::BindClear => app.menu.bind_capture_clear(),
+                PcHit::BindCancel => app.menu.bind_capture_cancel(),
+                PcHit::FooterSelect => app.handle(Input::Select),
+                PcHit::Star => app.menu.toggle_favourite(),
+                PcHit::Close => app.handle(Input::Toggle),
+                PcHit::Step(i, forward) => {
+                    let moved = app.menu.mouse_hover(i);
+                    app.handle(if forward { Input::Right } else { Input::Left }) || moved
+                }
+                PcHit::Nothing => false,
+            };
+        }
+        // A right click goes back a page — never closes the menu.
+        if right_pressed && over && app.menu.depth() > 0 {
+            changed |= app.handle(Input::Back);
+        }
+        // The middle click stars the row under the pointer.
+        if middle_pressed && let PcHit::Row(i) = hit {
+            changed |= app.menu.mouse_hover(i);
+            changed |= app.menu.toggle_favourite();
+        }
+        // The wheel steps the selection wherever the pointer is: the
+        // title never sees it while this menu is open. It stops at the
+        // page's ends — the arrows wrap, the wheel does not.
+        let notches = knobs::take_wheel();
+        for _ in 0..notches.unsigned_abs().min(10) {
+            if !app.menu.mouse_wheel(notches < 0) {
+                break;
+            }
+            changed = true;
+        }
+        changed
+    }
+}
+
+/// The text entry's keys, as presses: letters, digits, space, Backspace
+/// and Escape on the keyboard; Ctrl+F opens the search, F2 renames the
+/// row, H stars it; on the pad the right-stick click stars it.
+#[cfg(windows)]
+struct TextKeys {
+    down: [bool; 256],
+    pad: u16,
+    primed: bool,
+    keys_stale: bool,
+}
+
+#[cfg(windows)]
+impl Default for TextKeys {
+    fn default() -> Self {
+        TextKeys {
+            down: [false; 256],
+            pad: 0,
+            primed: false,
+            keys_stale: false,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl TextKeys {
+    const VK_ESCAPE: u8 = 0x1B;
+    const VK_SPACE: u8 = 0x20;
+    const VK_CONTROL: u8 = 0x11;
+    const VK_F2: u8 = 0x71;
+    const VK_MINUS: u8 = 0xBD;
+
+    fn edge(&mut self, vk: u8) -> bool {
+        let now = crate::poll::down(vk);
+        let was = std::mem::replace(&mut self.down[vk as usize], now);
+        now && !was
+    }
+
+    /// Catches every tracked key edge up with the physical state without
+    /// acting on any of them.
+    fn sync_keyboard(&mut self) {
+        for vk in crate::keybinds::capture_vks().into_iter().chain([
+            Self::VK_ESCAPE,
+            crate::input::VK_RETURN,
+            crate::input::VK_BACK,
+            crate::keybinds::VK_DELETE,
+            crate::keybinds::VK_TAB,
+        ]) {
+            self.edge(vk);
+        }
+    }
+
+    /// The menu is closed: the first sample after it opens is a baseline,
+    /// never a press that was already held outside it.
+    fn unprime(&mut self) {
+        self.primed = false;
+    }
+
+    fn step(&mut self, app: &mut App, focused: bool, pad: u16) -> bool {
+        if !self.primed {
+            self.sync_keyboard();
+            self.pad = pad;
+            self.primed = true;
+            self.keys_stale = false;
+        }
+        let mut changed = false;
+        let pressed = pad & !self.pad;
+        self.pad = pad;
+        let typing = app.menu.entry_typing();
+        if !typing && pressed & crate::input::PAD_R3 != 0 {
+            changed |= app.menu.toggle_favourite();
+        }
+        // The left-stick click pins instead — the keep-across-restarts
+        // mark, not the favourite's ordering one.
+        if !typing && pressed & crate::input::PAD_L3 != 0 {
+            changed |= app.menu.toggle_pin(&app.backend);
+        }
+        // Typing is the keyboard's: the pad writes nothing. Its B backs
+        // out of an entry through the usual input path.
+        if !focused {
+            self.keys_stale = true;
+            return changed;
+        }
+        if self.keys_stale {
+            self.sync_keyboard();
+            self.keys_stale = false;
+        }
+        // Active keybind capture modal intercepts all keyboard/side-mouse edges
+        if app.menu.is_capturing_bind() {
+            if self.edge(Self::VK_ESCAPE) {
+                return app.menu.bind_capture_cancel() | changed;
+            }
+            if self.edge(crate::keybinds::VK_DELETE) || self.edge(crate::input::VK_BACK) {
+                return app.menu.bind_capture_clear() | changed;
+            }
+            if self.edge(crate::input::VK_RETURN) {
+                return app.menu.bind_capture_confirm_replace() | changed;
+            }
+            let ctrl = crate::poll::down(crate::keybinds::VK_CONTROL);
+            let shift = crate::poll::down(crate::keybinds::VK_SHIFT);
+            let alt = crate::poll::down(crate::keybinds::VK_MENU);
+            for vk in crate::keybinds::capture_vks() {
+                if self.edge(vk) {
+                    let chord = crate::keybinds::KeyChord::new(vk, ctrl, shift, alt);
+                    return app.menu.bind_capture_key(chord) | changed;
+                }
+            }
+            return changed;
+        }
+        let ctrl = crate::poll::down(Self::VK_CONTROL);
+        if ctrl && self.edge(b'F') {
+            return app.menu.search_open() | changed;
+        }
+        // A bare H stars the row — the edge is not consumed while typing,
+        // so the letter still writes into a rename or the search. F is the
+        // game's own again.
+        if !typing && (self.edge(b'H') || (!ctrl && self.edge(b'F'))) {
+            changed |= app.menu.toggle_favourite();
+        }
+        if !typing && knobs::visesor_layout() && self.edge(0x09) {
+            changed |= app.menu.toggle_sidebar_focus();
+        }
+        // B opens the keybind capture prompt for the selected row.
+        if !typing && !ctrl && self.edge(b'B') {
+            changed |= app.menu.start_bind_capture(&app.backend);
+            self.sync_keyboard();
+            return changed;
+        }
+        // Ctrl+Shift+F10 saves a compact debug report from anywhere.
+        if self.edge(0x79) && crate::poll::down(Self::VK_CONTROL) && crate::poll::down(0x10) {
+            app.save_debug_report();
+            changed = true;
+        }
+        // A bare J pins the row — same deal as H: never consumed while
+        // typing, so the letter still writes into the search or a rename.
+        if !typing && self.edge(b'J') {
+            changed |= app.menu.toggle_pin(&app.backend);
+        }
+        if self.edge(Self::VK_F2) {
+            changed |= app.menu.rename_selected(&app.backend);
+        }
+        if !typing {
+            // Keep the edges current so a held key does not type at once.
+            self.sync_keyboard();
+            return changed;
+        }
+        let shift = crate::poll::down(0x10);
+        for vk in (b'0'..=b'9').chain(b'A'..=b'Z') {
+            if self.edge(vk) && !ctrl {
+                let c = vk as char;
+                changed |= app
+                    .menu
+                    .entry_char(if shift { c } else { c.to_ascii_lowercase() });
+            }
+        }
+        if self.edge(Self::VK_SPACE) {
+            changed |= app.menu.entry_char(' ');
+        }
+        if self.edge(Self::VK_MINUS) {
+            changed |= app.menu.entry_char(if shift { '_' } else { '-' });
+        }
+        if self.edge(crate::input::VK_BACK) && !app.menu.entry_backspace() {
+            changed |= app.handle(Input::Back);
+        } else {
+            changed |= app.menu.entry_typing() != typing;
+        }
+        if self.edge(Self::VK_ESCAPE) {
+            changed |= app.menu.entry_cancel();
+        }
+        changed
+    }
+}
+
+
+#[cfg(windows)]
+struct KeybindRunner {
+    down: [bool; 256],
+    primed: bool,
+    open_down: bool,
+    was_capturing: bool,
+    /// After bind capture ends, ignore the still-held open key until it is released.
+    swallow_open: bool,
+}
+
+#[cfg(windows)]
+impl Default for KeybindRunner {
+    fn default() -> Self {
+        Self { down: [false; 256], primed: false, open_down: false, was_capturing: false, swallow_open: false }
+    }
+}
+
+#[cfg(windows)]
+impl KeybindRunner {
+    fn edge(&mut self, vk: u8) -> bool {
+        let now = crate::poll::down(vk);
+        let was = std::mem::replace(&mut self.down[vk as usize], now);
+        now && !was
+    }
+
+    fn sync(&mut self) {
+        for vk in crate::keybinds::capture_vks() {
+            self.edge(vk);
+        }
+    }
+
+    fn unprime(&mut self) {
+        self.primed = false;
+    }
+
+    fn note_capture(&mut self, capturing: bool) {
+        if self.was_capturing && !capturing {
+            self.swallow_open = true;
+        }
+        self.was_capturing = capturing;
+        if self.swallow_open && !crate::poll::down(crate::keybinds::open_key().vk) {
+            self.swallow_open = false;
+        }
+    }
+
+    /// Custom open key only. Default F7 is handled by input::KEYS, never here.
+    /// Opening requires focus. Closing is also allowed when the menu is open,
+    /// the keyboard is elsewhere, and the cursor is over the game — the same
+    /// case the default F7 path already allows.
+    fn check_custom_open_key(&mut self, focused: bool, allow_unfocused_close: bool) -> bool {
+        if !crate::keybinds::open_key_handled_by_runner() {
+            self.open_down = false;
+            return false;
+        }
+        let ok = crate::keybinds::open_key();
+        if !focused && !allow_unfocused_close {
+            self.open_down = false;
+            return false;
+        }
+        let now = crate::poll::down(ok.vk)
+            && crate::poll::down(crate::keybinds::VK_CONTROL) == ok.ctrl
+            && crate::poll::down(crate::keybinds::VK_SHIFT) == ok.shift
+            && crate::poll::down(crate::keybinds::VK_MENU) == ok.alt;
+        let was = std::mem::replace(&mut self.open_down, now);
+        if self.swallow_open {
+            return false;
+        }
+        now && !was
+    }
+
+    /// Fires matching custom quick keybinds while the menu is closed and the game is focused.
+    fn step(&mut self, app: &mut App, focused: bool) {
+        if !focused || !crate::keybinds::enabled() {
+            self.unprime();
+            return;
+        }
+        if !self.primed {
+            self.sync();
+            self.primed = true;
+            return;
+        }
+        let ctrl = crate::poll::down(crate::keybinds::VK_CONTROL);
+        let shift = crate::poll::down(crate::keybinds::VK_SHIFT);
+        let alt = crate::poll::down(crate::keybinds::VK_MENU);
+        // Edges are sampled once per tick so two binds that share a key
+        // with different modifiers (F5 and Ctrl+F5) can both see the press.
+        let mut edges = [false; 256];
+        for vk in 0..=255u8 {
+            let now = crate::poll::down(vk);
+            edges[vk as usize] = now && !self.down[vk as usize];
+            self.down[vk as usize] = now;
+        }
+        let binds = crate::keybinds::all_binds();
+        for (id, chord) in binds {
+            if edges[chord.vk as usize] && ctrl == chord.ctrl && shift == chord.shift && alt == chord.alt {
+                match app.menu.trigger_by_id(&id, &mut app.backend) {
+                    Ok(msg) => {
+                        if crate::keybinds::notices_on() {
+                            knobs::show_notice(msg);
+                        }
+                    }
+                    Err(err) => {
+                        if crate::keybinds::notices_on() {
+                            knobs::show_notice(err);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The thread: samples, moves, paints.
+#[cfg(windows)]
+fn run(app: &mut App) {
+    let mut keys = Keys::default();
+    let mut pads = crate::poll::Pads::default();
+    // Goes on from the last picture shown: a repeated number is not redrawn.
+    let mut version = PAINTED.lock().unwrap_or_else(|e| e.into_inner()).0;
+    let mut was_open = false;
+    let mut last_preset_chord = None;
+    let mut mouse = PcMouse::default();
+    let mut text = TextKeys::default();
+    let mut kb_runner = KeybindRunner::default();
+    let mut bumpers = crate::input::Bumpers::default();
+    loop {
+        if quit_requested() {
+            // A pinned value changed in the debounce's last breath still
+            // owes the file its write — the loop is leaving, do it now.
+            crate::pins::flush_final();
+            crate::game::flush_npc_shape_final();
+            return;
+        }
+        let now = Instant::now();
+        // The keyboard is read with one of our windows in front, and not
+        // while something else of ours has it (the F1 settings menu).
+        let focused = crate::poll::focused() && !knobs::keyboard_elsewhere();
+        let pad = pads.buttons();
+        let mut changed = false;
+        // Losing the foreground means the player clicked or alt-tabbed away:
+        // close the menu at once so the next click on the title belongs to
+        // the game, rather than first having to dismiss a still-open overlay.
+        if app.menu.is_open() && !crate::poll::focused() {
+            changed |= app.menu.close();
+        }
+        // The text entry (search, rename): its keys first, kept from the
+        // menu's own navigation — Backspace deletes instead of going back.
+        if app.menu.is_open() {
+            changed |= text.step(app, focused, pad);
+            kb_runner.unprime();
+        } else {
+            text.unprime();
+            if !knobs::keyboard_elsewhere() && !crate::spooner::editor_on() {
+                kb_runner.step(app, focused);
+            } else {
+                kb_runner.unprime();
+            }
+        }
+        let capturing_now = app.menu.is_capturing_bind();
+        kb_runner.note_capture(capturing_now);
+        let cursor_over_game = crate::poll::cursor_pos().is_some_and(|(cx, cy)| {
+            knobs::in_game_rect(cx, cy).unwrap_or(false)
+        });
+        let allow_unfocused_close = app.menu.is_open() && cursor_over_game;
+        if !capturing_now && kb_runner.check_custom_open_key(focused, allow_unfocused_close) {
+            changed |= app.handle(Input::Toggle);
+        }
+        let preset_chord = focused
+            .then(|| {
+                preset_for_chord(
+                    crate::poll::down(0x75), // F6
+                    [
+                        crate::poll::down(b'1'),
+                        crate::poll::down(b'2'),
+                        crate::poll::down(b'3'),
+                    ],
+                )
+            })
+            .flatten();
+        if preset_chord != last_preset_chord {
+            if !app.menu.is_open() && !knobs::keyboard_elsewhere() && !crate::spooner::editor_on() {
+                if let Some(id) = preset_chord {
+                    let notice = match app.backend.set(id, Value::None) {
+                        Ok(Some(notice)) => notice,
+                        Ok(None) => crate::lang::trf("{} preset applied.", &[("", id[7..].to_string())]),
+                        Err(error) => error,
+                    };
+                    knobs::show_notice(notice);
+                }
+            }
+            last_preset_chord = preset_chord;
+        }
+        let typing = app.menu.entry_typing();
+        knobs::set_typing(typing);
+        if crate::emotewheel::take_close_menu_request() && app.menu.is_open() {
+            changed |= app.menu.close();
+        }
+        {
+            let (out_w, out_h) = output_size().unwrap_or((1920, 1080));
+            crate::emotewheel::tick_input(
+                // The editor's keys (Z flies it on ZQSD) and pad buttons
+                // are not the wheel's.
+                app.menu.is_open() || typing || knobs::keyboard_elsewhere() || crate::spooner::editor_on(),
+                out_w as i32,
+                out_h as i32,
+                pad,
+                pads.sticks(),
+            );
+        }
+        let capturing = app.menu.is_capturing_bind() || kb_runner.swallow_open;
+        let custom_open = crate::keybinds::open_key_handled_by_runner();
+        let held = if capturing {
+            Held::default()
+        } else if focused {
+            Held::of_keys(
+                crate::poll::held_keys().filter(|&vk| {
+                    !(typing && vk == crate::input::VK_BACK)
+                        && !(custom_open && vk == crate::input::VK_F8)
+                }),
+            )
+        } else if app.menu.is_open()
+            && crate::poll::cursor_pos().is_some_and(|(cx, cy)| {
+                knobs::in_game_rect(cx, cy).unwrap_or(false)
+            })
+        {
+            // Another window has the keyboard, but the cursor is back on
+            // the title: the toggle keys alone still answer, so F4 closes
+            // the menu — everything else stays the foreign window's, so
+            // typing there never navigates here.
+            Held::of_keys(
+                crate::poll::held_keys()
+                    .filter(|&vk| vk == crate::keybinds::open_key().vk),
+            )
+        } else {
+            Held::default()
+        };
+        let held = held.union(Held::of_pad(pad));
+        for input in keys.step(held, now) {
+            changed |= app.handle(input);
+        }
+        // Horizon's tabs: the shoulder buttons, or Page Up and Page Down.
+        let tab = bumpers.step(
+            pad,
+            focused && crate::poll::down(0x21),
+            focused && crate::poll::down(0x22),
+        );
+        if let Some(forward) = tab
+            && app.menu.is_open()
+            && !app.menu.entry_typing()
+        {
+            if knobs::visesor_layout() {
+                changed |= app.menu.visesor_category_step(forward, &mut app.backend);
+            } else {
+                changed |= app.band_step(forward);
+            }
+        }
+        changed |= app.refresh_mods();
+        if app.menu.take_layout_reset() {
+            crate::nova::reset_moved();
+            crate::vicex::reset_moved();
+        }
+        if let Some(order) = app.menu.take_order_changed() {
+            crate::settings::write_through(|doc| {
+                doc.set(
+                    "menu.order",
+                    toml::Value::Array(order.iter().map(|l| crate::settings::text(l)).collect()),
+                );
+            });
+        }
+        if let Some(favs) = app.menu.take_favourites_changed() {
+            crate::settings::write_through(|doc| {
+                doc.set(
+                    "menu.favourites",
+                    toml::Value::Array(
+                        favs.iter()
+                            .map(|f| crate::settings::text(*f))
+                            .collect(),
+                    ),
+                );
+            });
+        }
+        // The shop follows the car only while one of its rows shows.
+        crate::vehshop::VIEWING.store(
+            is_open()
+                && app.menu.selected().is_some_and(|i| {
+                    i.id.starts_with("vshop.") || i.id.starts_with("go.vshop.")
+                }),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        // Entering the editor closes the menu: the keys are the editor's.
+        if crate::spooner::take_close_menu() && app.menu.close() {
+            changed = true;
+        }
+        // The visual changed: the tree's conditional items are rebuilt.
+        if knobs::take_tree_stale()
+            || crate::vehshop::DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed)
+            || crate::spooner::DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            app.menu
+                .refresh_pages(crate::tree::pages_with_mods(), MODS + 1);
+            changed = true;
+        }
+        // The New PC layout's mouse, while it is open and the cursor is
+        // on the title's window. The foreground focus does not matter:
+        // the overlay is topmost, so hovering it always answers — even
+        // after clicking another window and coming back, which never
+        // returns the focus by itself. A click meant for a foreign
+        // window covering the point is filtered inside the step by the
+        // hook's z-order verdict.
+        let mouse_here = crate::poll::cursor_pos().is_some_and(|(cx, cy)| {
+            knobs::in_game_rect(cx, cy).unwrap_or(false)
+        });
+        if app.menu.is_open() && knobs::mouse_layout() && mouse_here {
+            changed |= mouse.step(app);
+        } else {
+            mouse.reset(app);
+            if !crate::emotewheel::wheel_open() && !crate::emotewheel::locker_open() {
+                knobs::take_wheel();
+            }
+        }
+        // The menu unlocks once the player is there in the world.
+        #[cfg(windows)]
+        if app.menu.is_open() && crate::game::menu_locked() {
+            changed |= app.menu.close();
+            knobs::show_notice(crate::lang::tr(
+                "Menu locked: waiting for your character in the game.",
+            ));
+        }
+        let open = app.menu.is_open();
+        if open != was_open {
+            // The menu-open slow motion engages or lets go (the world's
+            // half/quarter/paused speed while the menu is up).
+            crate::game::menu_visibility(open);
+        }
+        if open && !was_open {
+            welcome_once(&mut app.menu);
+            diag("menu open");
+        } else if !open && was_open {
+            diag("menu closed");
+            // The pad buttons still down — RB + A — stay hidden
+            // from the title until let go: the press that closed the
+            // menu must not reach the game.
+            crate::input::pad_closed(pad);
+        }
+        was_open = open;
+        if !open {
+            crate::input::pad_linger_tick(pad);
+        }
+        // Closed: presents stop drawing at once. Opened: once its picture
+        // is painted (below), so no present shows the one from last time.
+        if !open && is_open() {
+            knobs::set_work(knobs::DRAW, false);
+        }
+        if open {
+            // Things change behind the menu too (F3, a screenshot saved):
+            // looked at twice a second.
+            let stale = app
+                .painted_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(500));
+            let visesor_anim = knobs::visesor_layout() && crate::vicex::animating();
+            if changed
+                || stale
+                || visesor_anim
+                || (knobs::pc_layout() && crate::paint::pc_animating())
+                || (knobs::band_layout() && crate::horizon::animating())
+                || app
+                    .last
+                    .as_ref()
+                    .is_some_and(|(_, s, _)| *s != scale_for(HEIGHT.load(Ordering::Relaxed)))
+            {
+                if let Some(layers) = app.repaint(scale_for(HEIGHT.load(Ordering::Relaxed))) {
+                    version += 1;
+                    *PAINTED.lock().unwrap_or_else(|e| e.into_inner()) =
+                        (version, Some(Arc::new(layers)));
+                } else {
+                    app.painted_at = Some(Instant::now());
+                }
+            }
+            if !is_open() {
+                knobs::set_work(knobs::DRAW, true);
+            }
+        }
+        // A pinned value that moved settles, then writes through once.
+        crate::pins::flush();
+        crate::remember::flush();
+        crate::game::flush_npc_shape();
+        // Dynamic frame pacing: 60-120+ fps while animating or tracking mouse,
+        // snappy input polling while open and idle, low CPU while closed, and
+        // subtract this iteration's work time so render cost never stacks onto sleep.
+        let animating_now = open
+            && ((knobs::visesor_layout() && crate::vicex::animating())
+                || (knobs::pc_layout() && crate::paint::pc_animating())
+                || (knobs::band_layout() && crate::horizon::animating()));
+        let beat_ms = if animating_now || (open && knobs::mouse_layout()) {
+            8
+        } else if open {
+            10
+        } else {
+            16
+        };
+        let spent = now.elapsed();
+        let wait = Duration::from_millis(beat_ms).saturating_sub(spent);
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speedo_gear_labels_follow_the_vehicle_selector() {
+        assert_eq!(speedo_gear_text(0), "R");
+        assert_eq!(speedo_gear_text(-1), "N");
+        assert_eq!(speedo_gear_text(crate::game::SPEEDO_GEAR_DRIVE), "D");
+        assert_eq!(speedo_gear_text(1), "1");
+        assert_eq!(speedo_gear_text(8), "8");
+    }
+
+    #[test]
+    fn a_preview_is_painted_and_repaints_only_on_change() {
+        let mut app = App::new(Box::new(crate::font::Dots));
+        app.handle(Input::Toggle);
+        assert!(app.repaint(1.0).is_some());
+        assert!(app.repaint(1.0).is_none());
+        app.handle(Input::Down);
+        assert!(app.repaint(1.0).is_some());
+        // One line down: the next tile of the column on a grid.
+        assert_eq!(app.menu.view(&app.backend).highlight, app.menu.columns());
+        assert!(app.repaint(1.5).is_some(), "a new scale paints again");
+    }
+
+    #[test]
+    fn only_one_asks_for_the_menu_open_at_start() {
+        use std::ffi::OsStr;
+        assert!(opens_at_start(Some(OsStr::new("1"))));
+        assert!(!opens_at_start(Some(OsStr::new("0"))));
+        assert!(!opens_at_start(Some(OsStr::new(""))));
+        assert!(!opens_at_start(None));
+        // What the thread does then: the first page, open, painted.
+        let mut app = App::new(Box::new(crate::font::Dots));
+        app.handle(Input::Toggle);
+        assert!(app.menu.is_open());
+        // viseSOR auto-opens the first category; other layouts stay on the root.
+        if knobs::visesor_layout() {
+            assert!(app.menu.depth() >= 1);
+        } else {
+            assert_eq!(app.menu.depth(), 0);
+            assert_eq!(app.repaint(1.0).map(|l| l.page), Some(0));
+        }
+        assert!(app.repaint(1.0).is_some());
+    }
+
+    #[test]
+    fn closed_menu_preset_chords_require_f6_and_one_number() {
+        assert_eq!(
+            preset_for_chord(true, [true, false, false]),
+            Some("preset.drive")
+        );
+        assert_eq!(
+            preset_for_chord(true, [false, true, false]),
+            Some("preset.chaos")
+        );
+        assert_eq!(
+            preset_for_chord(true, [false, false, true]),
+            Some("preset.calm")
+        );
+        assert_eq!(preset_for_chord(false, [true, false, false]), None);
+        assert_eq!(preset_for_chord(true, [true, true, false]), None);
+        assert_eq!(preset_for_chord(true, [false, false, false]), None);
+    }
+
+    #[test]
+    fn scale_follows_the_picture() {
+        let _one = knobs::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        knobs::MENU_SCALE.set(1.0);
+        assert_eq!(scale_for(2160), 2.0);
+        assert_eq!(scale_for(1080), 1.0);
+    }
+}
