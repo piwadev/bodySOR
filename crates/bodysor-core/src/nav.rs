@@ -160,6 +160,31 @@ pub fn move_focus(rects: &[FocusRect], current: Option<usize>, dir: NavDir) -> O
     }
 }
 
+/// Scroll minimally so a keyboard/controller focus target becomes visible.
+pub fn focus_scroll(sc: &mut ListScroll, row: usize, total: usize, visible: usize) {
+    sc.ensure_visible(row, total, visible);
+}
+
+/// Directional movement that does not wrap, used when leaving a list.
+pub fn move_focus_directional(rects: &[FocusRect], current: usize, dir: NavDir) -> Option<usize> {
+    let r = *rects.get(current)?;
+    let mut best: Option<(i64, usize)> = None;
+    for (i, c) in rects.iter().enumerate() {
+        if i == current { continue; }
+        let dy = c.cy() - r.cy();
+        let primary = match dir {
+            NavDir::Up if dy < 0 => -dy,
+            NavDir::Down if dy > 0 => dy,
+            _ => continue,
+        };
+        let score = i64::from(primary) + i64::from((c.cx() - r.cx()).abs()) * 3;
+        if best.is_none_or(|(b, _)| score < b) {
+            best = Some((score, i));
+        }
+    }
+    best.map(|(_, i)| i)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

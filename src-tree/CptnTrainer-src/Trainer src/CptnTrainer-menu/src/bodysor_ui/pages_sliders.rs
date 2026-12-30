@@ -192,19 +192,36 @@ impl BodySorStudio {
                 let lo = self.state.admin.slider_limits.body_min_pct;
                 let hi = self.state.admin.slider_limits.body_max_pct;
                 let row_h = sc(40.0, s);
+                let group_ctrls: Vec<(usize, _)> = BODY_CONTROLS
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.group == active_grp)
+                    .collect();
+                let visible = ((list_h - sc(8.0, s)) / row_h).max(1) as usize;
+                self.last_list_total = group_ctrls.len();
+                self.last_list_visible = visible;
+                let scroll = self.slider_scroll.clamp(group_ctrls.len(), visible);
                 let mut ry = list_y + sc(4.0, s);
-
-                for (idx, ctrl) in BODY_CONTROLS.iter().enumerate() {
-                    if ctrl.group != active_grp {
-                        continue;
-                    }
-                    if ry + row_h > list_y + list_h {
-                        break;
-                    }
+                for (slot, &(idx, ctrl)) in
+                    group_ctrls.iter().skip(scroll).take(visible).enumerate()
+                {
+                    self.begin_list_row(scroll + slot);
                     let val = self.body_sliders_pct[idx];
                     self.draw_slider_row(cv, x, ry, w, row_h, ctrl.label, val, lo, hi, "%", DragTarget::Body(idx), fonts);
                     ry += row_h;
                 }
+                self.end_list_rows();
+                draw_scrollbar(
+                    cv,
+                    x,
+                    list_y,
+                    w,
+                    list_h,
+                    group_ctrls.len(),
+                    visible,
+                    scroll,
+                    s,
+                );
             }
             SliderSubTab::HeightAndFit => {
                 let list_h = (y + h - cy).max(sc(80.0, s));
@@ -229,6 +246,7 @@ impl BodySorStudio {
                 self.last_list_visible = visible;
                 let scroll = self.slider_scroll.clamp(FIT_CONTROLS.len(), visible);
                 for (idx, ctrl) in FIT_CONTROLS.iter().enumerate().skip(scroll).take(visible) {
+                    self.begin_list_row(idx);
                     let val = self.fit_sliders_cm[idx];
                     self.draw_slider_row(
                         cv, x, ry, w, row_h, ctrl.label,
@@ -251,6 +269,7 @@ impl BodySorStudio {
                 let scroll = self.slider_scroll.clamp(BODY_PRESETS.len(), visible);
                 let mut ry = cy + sc(4.0, s);
                 for (pi, preset) in BODY_PRESETS.iter().enumerate().skip(scroll).take(visible) {
+                    self.begin_list_row(pi);
                     let hov = mx >= x && mx < x + w && my >= ry && my < ry + row_h;
                     fill_rect(cv, x + 1, ry + 1, w - 2, row_h - 2, if hov { BG_HOVER } else { BG_SURFACE });
                     cv.text(&fonts.heading, x + sc(14.0, s), ry + sc(9.0, s), preset.name, TEXT_PRI);
@@ -343,7 +362,8 @@ impl BodySorStudio {
             self.last_list_visible = visible;
             let scroll = self.slider_scroll.clamp(sec_ctrls.len(), visible);
             let mut ry = list_y + sc(4.0, s);
-            for &(idx, ctrl) in sec_ctrls.iter().skip(scroll).take(visible) {
+            for (slot, &(idx, ctrl)) in sec_ctrls.iter().skip(scroll).take(visible).enumerate() {
+                self.begin_list_row(scroll + slot);
                 let val = self.face_sliders_pct[idx];
                 self.draw_slider_row(cv, x, ry, w, row_h, ctrl.label, val, lo, hi, "%", DragTarget::Face(idx), fonts);
                 ry += row_h;

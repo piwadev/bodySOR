@@ -18,8 +18,8 @@
 //!   sliders, and 8 Clothes Fit bone sliders live on the script thread.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bodysor_core::state::CharacterId;
@@ -32,7 +32,8 @@ use super::metaped::{
 use super::pose_morphs::{self, MorphTargets};
 
 /// Maximum time to wait for GTA VI to stream a MetaPed piece before failing cleanly.
-const STREAM_TIMEOUT: Duration = Duration::from_millis(2800);
+const STREAM_TIMEOUT: Duration = Duration::from_secs(6);
+const STREAM_RETRY: Duration = Duration::from_secs(1);
 /// Maximum entries kept in the diagnostic ring buffer for Ctrl+Shift+F9 reports.
 const DIAG_CAP: usize = 300;
 /// Hard cap on pending bridge commands so the queue can never grow unbounded.
@@ -107,15 +108,25 @@ pub fn diag_dump() -> Vec<String> {
 #[derive(Clone, Debug)]
 pub enum BridgeCmd {
     /// Apply a catalog item temporarily for "Preview while browsing".
-    PreviewItem { id: u64, item_hash: u32, replace_hashes: Vec<u32> },
+    PreviewItem {
+        id: u64,
+        item_hash: u32,
+        replace_hashes: Vec<u32>,
+    },
     /// Apply multiple catalog items temporarily (pre-made/custom outfit preview).
     PreviewOutfit { id: u64, items: Vec<u32> },
     /// Cancel active temporary preview, release preview assets, and restore worn look.
     CancelPreview { id: u64 },
     /// Permanently equip a catalog item (only commits/charges in UI if ok=true).
-    EquipItem { id: u64, item_hash: u32, replace_hashes: Vec<u32> },
+    EquipItem {
+        id: u64,
+        item_hash: u32,
+        replace_hashes: Vec<u32>,
+    },
     /// Permanently equip a full outfit of item hashes.
     EquipOutfit { id: u64, items: Vec<u32> },
+    /// Load a saved appearance, skipping unavailable pieces and continuing.
+    AutoLoadOutfit { id: u64, items: Vec<u32> },
     /// Remove a worn item from the live ped (refuses base body items).
     RemoveItem { id: u64, item_hash: u32 },
     /// Toggle wearing vs removing outer outfit (moved from viseSOR `toggle_outfit`).
@@ -137,9 +148,18 @@ pub enum BridgeCmd {
     /// Reset all 8 Clothes Fit bone sliders.
     ResetFitSliders,
     /// Apply full height + face + fit morph state (e.g. auto-load, preset, cancel).
-    ApplyMorphs { height_pct: f32, face_pct: [f32; 30], fit_cm: [f32; 8] },
+    ApplyMorphs {
+        height_pct: f32,
+        face_pct: [f32; 30],
+        fit_cm: [f32; 8],
+    },
     /// Enable/update the scripted preview camera.
-    SetCamera { active: bool, preset: CameraPreset, yaw_deg: f32, zoom: f32 },
+    SetCamera {
+        active: bool,
+        preset: CameraPreset,
+        yaw_deg: f32,
+        zoom: f32,
+    },
     /// Refresh worn items & active character from the live game ped.
     SyncFromGame,
 }
@@ -208,6 +228,18 @@ struct PendingWear {
     started_at: Instant,
     is_outfit: bool,
     toggle_restore: bool,
+    best_effort: bool,
+    last_request: Instant,
+    skipped: usize,
+    /// Rollback reports the original failed commit when it finishes.
+    rollback_error: Option<String>,
+}
+
+struct CommitBackup {
+    ped: [u64; 2],
+    worn: Vec<Worn>,
+    committed: BTreeMap<u32, Worn>,
+    removed_preview: bool,
 }
 
 struct BridgeState {
@@ -221,6 +253,8 @@ struct BridgeState {
     preview_applied_hashes: Vec<u32>,
     committed_streamed: BTreeMap<u32, Worn>,
     pending: Option<PendingWear>,
+    backup: Option<CommitBackup>,
+    last_tick: Option<Instant>,
     morphs: MorphTargets,
     morphs_dirty: bool,
     natural_size: [f32; 3],
@@ -258,6 +292,8 @@ static BRIDGE: Mutex<BridgeState> = Mutex::new(BridgeState {
     preview_applied_hashes: Vec::new(),
     committed_streamed: BTreeMap::new(),
     pending: None,
+    backup: None,
+    last_tick: None,
     morphs: MorphTargets {
         height_pct: 100.0,
         face_pct: [0.0; 30],
@@ -285,29 +321,132 @@ pub fn enqueue(cmd: BridgeCmd) {
             }
         }
         BridgeCmd::SetCamera { .. } => {
-            b.queue.retain(|c| !matches!(c, BridgeCmd::SetCamera { .. }));
+            b.queue
+                .retain(|c| !matches!(c, BridgeCmd::SetCamera { .. }));
         }
         BridgeCmd::SetBodySlider { control_idx, .. } => {
             let idx = *control_idx;
-            b.queue.retain(|c| !matches!(c, BridgeCmd::SetBodySlider { control_idx: i, .. } if *i == idx));
+            b.queue.retain(
+                |c| !matches!(c, BridgeCmd::SetBodySlider { control_idx: i, .. } if *i == idx),
+            );
         }
         BridgeCmd::SetHeight { .. } => {
-            b.queue.retain(|c| !matches!(c, BridgeCmd::SetHeight { .. }));
+            b.queue
+                .retain(|c| !matches!(c, BridgeCmd::SetHeight { .. }));
         }
         BridgeCmd::SetFaceSlider { idx, .. } => {
             let target = *idx;
-            b.queue.retain(|c| !matches!(c, BridgeCmd::SetFaceSlider { idx: i, .. } if *i == target));
+            b.queue
+                .retain(|c| !matches!(c, BridgeCmd::SetFaceSlider { idx: i, .. } if *i == target));
         }
         BridgeCmd::SetFitSlider { idx, .. } => {
             let target = *idx;
-            b.queue.retain(|c| !matches!(c, BridgeCmd::SetFitSlider { idx: i, .. } if *i == target));
+            b.queue
+                .retain(|c| !matches!(c, BridgeCmd::SetFitSlider { idx: i, .. } if *i == target));
         }
         _ => {}
     }
+    // Keep only the latest preview between two ordering barriers.
+    if is_preview_cmd(&cmd) {
+        let last = b.queue.iter().rposition(is_dressing);
+        if let Some(i) = last {
+            if is_preview_cmd(&b.queue[i]) {
+                b.queue.remove(i);
+            }
+        }
+    }
     while b.queue.len() >= MAX_QUEUE {
-        b.queue.pop_front();
+        let i = b
+            .queue
+            .iter()
+            .position(|c| matches!(c, BridgeCmd::SyncFromGame))
+            .or_else(|| b.queue.iter().position(|c| is_preview_cmd(c)))
+            .unwrap_or(0);
+        if let Some(old) = b.queue.remove(i) {
+            diag_log(format!("bridge: queue full, dropped {:?}", old));
+            if let Some((id, kind)) = commit_kind(&old) {
+                b.results.push_back(BridgeResult {
+                    id,
+                    ok: false,
+                    message: "Queue full".into(),
+                    kind,
+                });
+            }
+        }
     }
     b.queue.push_back(cmd);
+}
+
+fn is_preview_cmd(c: &BridgeCmd) -> bool {
+    matches!(
+        c,
+        BridgeCmd::PreviewItem { .. } | BridgeCmd::PreviewOutfit { .. }
+    )
+}
+fn is_dressing(c: &BridgeCmd) -> bool {
+    matches!(
+        c,
+        BridgeCmd::PreviewItem { .. }
+            | BridgeCmd::PreviewOutfit { .. }
+            | BridgeCmd::CancelPreview { .. }
+            | BridgeCmd::EquipItem { .. }
+            | BridgeCmd::EquipOutfit { .. }
+            | BridgeCmd::AutoLoadOutfit { .. }
+            | BridgeCmd::RemoveItem { .. }
+            | BridgeCmd::ToggleOutfit { .. }
+    )
+}
+fn commit_kind(c: &BridgeCmd) -> Option<(u64, BridgeResultKind)> {
+    match c {
+        BridgeCmd::EquipItem { id, item_hash, .. } => {
+            Some((*id, BridgeResultKind::EquipItem(*item_hash)))
+        }
+        BridgeCmd::EquipOutfit { id, items } => {
+            Some((*id, BridgeResultKind::EquipOutfit(items.clone())))
+        }
+        _ => None,
+    }
+}
+fn cmd_id(c: &BridgeCmd) -> Option<u64> {
+    commit_kind(c).map(|(id, _)| id)
+}
+
+/// Whether the bridge is still ticking and owns this command (queued,
+/// streaming, rolling back, or holding an unread result). A queued command
+/// behind an actively progressing job also remains alive.
+pub fn still_working_on(id: u64) -> bool {
+    let b = BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
+    let alive = b
+        .last_tick
+        .is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+    alive
+        && (b.pending.as_ref().is_some_and(|p| p.id == id)
+            || b.results.iter().any(|r| r.id == id)
+            || b.queue.iter().any(|c| cmd_id(c) == Some(id)))
+}
+
+/// Expire a command atomically with respect to the script thread.
+/// Returns true only if the command was removed before it could run or
+/// lost by the bridge. If a result is waiting or the bridge is alive, keep it.
+pub fn expire_commit(id: u64) -> bool {
+    let mut b = BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
+    let alive = b
+        .last_tick
+        .is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+    if b.results.iter().any(|r| r.id == id) {
+        return false;
+    }
+    if alive
+        && (b.pending.as_ref().is_some_and(|p| p.id == id)
+            || b.queue.iter().any(|c| cmd_id(c) == Some(id)))
+    {
+        return false;
+    }
+    if let Some(i) = b.queue.iter().position(|c| cmd_id(c) == Some(id)) {
+        b.queue.remove(i);
+    }
+    diag_log(format!("bridge: commit id={id} timed out; alive={alive}"));
+    true
 }
 
 pub fn drain_results() -> Vec<BridgeResult> {
@@ -316,7 +455,11 @@ pub fn drain_results() -> Vec<BridgeResult> {
 }
 
 pub fn snapshot() -> LiveGameSnapshot {
-    BRIDGE.lock().unwrap_or_else(|e| e.into_inner()).snapshot.clone()
+    BRIDGE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .snapshot
+        .clone()
 }
 
 /// Called every script-thread frame from `Game::update_bodysor`.
@@ -335,12 +478,15 @@ pub unsafe fn script_tick<F, S>(
     F: FnMut(u64, &[u64]) -> Result<[u64; 4], String>,
     S: FnMut(BodySliderOp),
 {
-    let mp = MetaPed::checked(base, size).ok().filter(|m| m.can_dress().is_ok());
+    let mp = MetaPed::checked(base, size)
+        .ok()
+        .filter(|m| m.can_dress().is_ok());
     let metaped_ready = mp.is_some();
     let pose_helpers = pose_morphs::pose_helpers_ok(base);
 
     BRIDGE_ALIVE.store(true, Ordering::Relaxed);
     let mut b = BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
+    b.last_tick = Some(Instant::now());
     b.snapshot.game_connected = ped_ref[0] != 0;
     b.snapshot.metaped_ready = metaped_ready;
     b.snapshot.bodyshape_ready = bodyshape_ok;
@@ -391,11 +537,11 @@ pub unsafe fn script_tick<F, S>(
 
     // 3. Advance any in-flight asynchronous MetaPed streaming/equip/restore job.
     if let Some(mut pending) = b.pending.take() {
-        let mut keep_pending = false;
         if let Some(ref mp) = mp {
+            let mut finished = false;
+            let mut failed: Option<String> = None;
             if let Some(key) = pending.current_key {
-                let resident = unsafe { mp.resident(&key) };
-                if resident {
+                if unsafe { mp.resident(&key) } {
                     let wore = call_native(WEAR_NATIVE, &args_wear_native(ped_ref, &key))
                         .is_ok_and(|r| r[0] & 0xff != 0);
                     if wore {
@@ -403,126 +549,64 @@ pub unsafe fn script_tick<F, S>(
                             b.preview_applied_hashes.push(key.item);
                             b.preview_streamed.push(key);
                             b.snapshot.preview_active = true;
-                        } else if !pending.is_restore {
+                        } else {
                             b.committed_streamed.insert(key.item, key);
                         }
-                        pending.index += 1;
                         pending.current_key = None;
-
-                        let total = if pending.is_restore {
-                            pending.exact_keys.len()
-                        } else {
-                            pending.items.len()
-                        };
-                        if pending.index < total {
-                            let next_res = if pending.is_restore {
-                                let nk = pending.exact_keys[pending.index];
-                                unsafe { start_stream_exact_key(mp, nk) }
-                            } else {
-                                let next_item = pending.items[pending.index];
-                                unsafe { start_stream_piece(mp, ped_ref, next_item) }
-                            };
-                            match next_res {
-                                Ok(nk) => {
-                                    pending.current_key = Some(nk);
-                                    pending.started_at = Instant::now();
-                                    keep_pending = true;
-                                }
-                                Err(err) => {
-                                    diag_log(format!("dress: stream next failed: {err}"));
-                                    b.snapshot.last_error = Some(err.clone());
-                                    b.results.push_back(BridgeResult {
-                                        id: pending.id,
-                                        ok: false,
-                                        message: err,
-                                        kind: result_kind(&pending),
-                                    });
-                                }
-                            }
-                        } else {
-                            // Job complete!
-                            if !pending.is_preview && !pending.is_restore {
-                                b.saved_before_preview = None;
-                                b.preview_applied_hashes.clear();
-                                let to_rel: Vec<Worn> = b.preview_streamed.drain(..).collect();
-                                for pk in to_rel {
-                                    unsafe { mp.release(&pk) };
-                                    b.snapshot.leaked_assets_released += 1;
-                                }
-                                b.snapshot.preview_active = false;
-                            }
-                            if pending.toggle_restore {
-                                b.snapshot.outfit_stripped = false;
-                            }
-                            b.snapshot.last_error = None;
-                            diag_log(format!(
-                                "dress: completed job id={} preview={} restore={} count={total}",
-                                pending.id, pending.is_preview, pending.is_restore
-                            ));
-                            b.results.push_back(BridgeResult {
-                                id: pending.id,
-                                ok: true,
-                                message: if pending.toggle_restore {
-                                    "Previous outfit restored".into()
-                                } else if pending.is_restore {
-                                    "Preview cancelled and previous look restored".into()
-                                } else if pending.is_preview {
-                                    "Preview applied".into()
-                                } else {
-                                    "Equipped on character".into()
-                                },
-                                kind: result_kind(&pending),
-                            });
-                        }
-                    } else if pending.is_restore {
-                        // On restore, skip an unwearable piece and continue restoring the rest!
-                        diag_log(format!(
-                            "restore: game skipped piece 0x{:08X}, continuing",
-                            key.item
-                        ));
                         pending.index += 1;
-                        pending.current_key = None;
-                        if pending.index < pending.exact_keys.len() {
-                            if let Ok(nk) = unsafe { start_stream_exact_key(mp, pending.exact_keys[pending.index]) } {
-                                pending.current_key = Some(nk);
-                                pending.started_at = Instant::now();
-                                keep_pending = true;
-                            }
-                        } else {
-                            if pending.toggle_restore {
-                                b.snapshot.outfit_stripped = false;
-                            }
-                            b.results.push_back(BridgeResult {
-                                id: pending.id,
-                                ok: true,
-                                message: "Previous look restored".into(),
-                                kind: result_kind(&pending),
-                            });
+                        match unsafe { advance_job(mp, ped_ref, &mut pending) } {
+                            Ok(true) => {}
+                            Ok(false) => finished = true,
+                            Err(e) => failed = Some(e),
                         }
                     } else {
-                        unsafe { mp.release(&key) };
-                        b.snapshot.leaked_assets_released += 1;
-                        let err = format!(
-                            "Game rejected item 0x{:08X} (not charged or committed)",
-                            key.item
-                        );
-                        diag_log(format!("dress: {err}"));
-                        b.snapshot.last_error = Some(err.clone());
-                        b.results.push_back(BridgeResult {
-                            id: pending.id,
-                            ok: false,
-                            message: err,
-                            kind: result_kind(&pending),
-                        });
+                        failed = Some(format!("Game rejected item 0x{:08X}", key.item));
                     }
                 } else if pending.started_at.elapsed() >= STREAM_TIMEOUT {
-                    unsafe { mp.release(&key) };
-                    b.snapshot.leaked_assets_released += 1;
-                    let err = format!(
-                        "Timed out loading item 0x{:08X} (not charged or committed)",
+                    failed = Some(format!(
+                        "Timed out loading item 0x{:08X} after 6 s",
                         key.item
-                    );
-                    diag_log(format!("dress: {err}"));
+                    ));
+                } else if pending.last_request.elapsed() >= STREAM_RETRY {
+                    let ok = unsafe { mp.request(&key) };
+                    pending.last_request = Instant::now();
+                    if !ok {
+                        diag_log(format!("dress: re-request refused for 0x{:08X}", key.item));
+                    }
+                }
+            } else {
+                // A job whose first piece failed is normally handled when started.
+                finished = true;
+            }
+
+            if let Some(err) = failed {
+                diag_log(format!("dress: job id={} piece failed: {err}", pending.id));
+                if let Some(key) = pending.current_key.take() {
+                    // Keep an asset still referenced by the previous committed look.
+                    let retained = b
+                        .backup
+                        .as_ref()
+                        .is_some_and(|bk| bk.committed.values().any(|w| *w == key))
+                        || b.committed_streamed.values().any(|w| *w == key);
+                    if !retained {
+                        unsafe { mp.release(&key) };
+                        b.snapshot.leaked_assets_released += 1;
+                    }
+                }
+                if pending.best_effort || pending.is_restore {
+                    pending.skipped += 1;
+                    pending.index += 1;
+                    match unsafe { advance_job(mp, ped_ref, &mut pending) } {
+                        Ok(true) => b.pending = Some(pending),
+                        Ok(false) => finish_job(&mut b, mp, pending),
+                        Err(e) => {
+                            diag_log(format!("dress: unexpected continuation error: {e}"));
+                            finish_job(&mut b, mp, pending);
+                        }
+                    }
+                } else if !pending.is_preview {
+                    rollback_commit(&mut b, mp, ped_ref, pending, err, &mut call_native);
+                } else {
                     b.snapshot.last_error = Some(err.clone());
                     b.results.push_back(BridgeResult {
                         id: pending.id,
@@ -530,30 +614,72 @@ pub unsafe fn script_tick<F, S>(
                         message: err,
                         kind: result_kind(&pending),
                     });
-                } else {
-                    keep_pending = true;
                 }
+            } else if finished {
+                finish_job(&mut b, mp, pending);
+            } else {
+                b.pending = Some(pending);
             }
         } else {
-            b.results.push_back(BridgeResult {
-                id: pending.id,
-                ok: false,
-                message: "Character appearance system unavailable in this game build".into(),
-                kind: result_kind(&pending),
-            });
-        }
-        if keep_pending {
-            b.pending = Some(pending);
+            diag_log(format!(
+                "dress: appearance system unavailable during job id={}",
+                pending.id
+            ));
+            // Keep the job while the character is temporarily unavailable, but
+            // eventually report failure. Preserve backup only if rollback can run.
+            if pending.started_at.elapsed() < STREAM_TIMEOUT {
+                b.pending = Some(pending);
+            } else {
+                b.backup = None;
+                b.results.push_back(BridgeResult {
+                    id: pending.id,
+                    ok: false,
+                    message: pending.rollback_error.clone().unwrap_or_else(|| {
+                        "Character appearance system unavailable in this game build".into()
+                    }),
+                    kind: result_kind(&pending),
+                });
+            }
         }
     }
 
     // 4. Process queued commands (up to 6 per frame).
     for _ in 0..6 {
-        let Some(cmd) = b.queue.pop_front() else {
+        // Preserve every in-flight commit, auto-load and restore. Camera,
+        // slider and read-only sync commands may run while dressing continues.
+        let mut index = None;
+        for (i, c) in b.queue.iter().enumerate() {
+            if let Some(ref p) = b.pending {
+                if is_dressing(c) {
+                    if !p.is_preview {
+                        continue;
+                    }
+                }
+            }
+            index = Some(i);
+            break;
+        }
+        let Some(index) = index else {
             break;
         };
+        let Some(cmd) = b.queue.remove(index) else {
+            break;
+        };
+        if is_dressing(&cmd) && b.pending.as_ref().is_some_and(|p| p.is_preview) {
+            if let Some(p) = b.pending.take() {
+                if let (Some(k), Some(mp)) = (p.current_key, mp.as_ref()) {
+                    unsafe { mp.release(&k) };
+                    b.snapshot.leaked_assets_released += 1;
+                }
+            }
+        }
         match cmd {
-            BridgeCmd::SetCamera { active, preset, yaw_deg, zoom } => {
+            BridgeCmd::SetCamera {
+                active,
+                preset,
+                yaw_deg,
+                zoom,
+            } => {
                 b.camera.active = active;
                 b.camera.preset = preset;
                 b.camera.yaw_deg = yaw_deg;
@@ -578,7 +704,11 @@ pub unsafe fn script_tick<F, S>(
                         && ped_ref[0] != 0
                         && let Ok(ped_ptr) = unsafe { mp.resolve(ped_ref) }
                     {
-                        let slot = match who { 0 => 0usize, 1 => 1usize, _ => 2usize };
+                        let slot = match who {
+                            0 => 0usize,
+                            1 => 1usize,
+                            _ => 2usize,
+                        };
                         let nat = b.natural_size[slot] - 1.0;
                         unsafe { pose_morphs::size_set(ped_ptr, nat) };
                     }
@@ -604,7 +734,11 @@ pub unsafe fn script_tick<F, S>(
                 b.morphs.fit_cm = [0.0; 8];
                 b.morphs_dirty = true;
             }
-            BridgeCmd::ApplyMorphs { height_pct, face_pct, fit_cm } => {
+            BridgeCmd::ApplyMorphs {
+                height_pct,
+                face_pct,
+                fit_cm,
+            } => {
                 b.morphs.height_pct = height_pct.clamp(100.0, 125.0);
                 b.morphs.face_pct = face_pct;
                 b.morphs.fit_cm = fit_cm;
@@ -619,21 +753,27 @@ pub unsafe fn script_tick<F, S>(
                 {
                     b.snapshot.worn_hashes = worn
                         .into_iter()
-                        .filter(|w| !is_protected_body_item(w.item) && !is_protected_category(w.category))
+                        .filter(|w| {
+                            !is_protected_body_item(w.item) && !is_protected_category(w.category)
+                        })
                         .map(|w| w.item)
                         .collect();
                 }
             }
             BridgeCmd::RemoveItem { id, item_hash } => {
                 if is_protected_body_item(item_hash) {
-                    diag_log(format!("remove: refused protected body item 0x{item_hash:08X}"));
+                    diag_log(format!(
+                        "remove: refused protected body item 0x{item_hash:08X}"
+                    ));
                     b.results.push_back(BridgeResult {
                         id,
                         ok: false,
                         message: "Base body layers cannot be removed".into(),
                         kind: BridgeResultKind::RemoveItem(item_hash),
                     });
-                } else if let Some(ref mp) = mp && ped_ref[0] != 0 {
+                } else if let Some(ref mp) = mp
+                    && ped_ref[0] != 0
+                {
                     let _ = call_native(TAKE_OFF_NATIVE, &args_take_off_native(ped_ref, item_hash));
                     if let Ok(ped_ptr) = unsafe { mp.resolve(ped_ref) } {
                         let _ = unsafe { mp.remove_item(ped_ptr, item_hash) };
@@ -659,25 +799,17 @@ pub unsafe fn script_tick<F, S>(
                 }
             }
             BridgeCmd::ToggleOutfit { id } => {
-                if let Some(ref mp) = mp && ped_ref[0] != 0 {
+                if let Some(ref mp) = mp
+                    && ped_ref[0] != 0
+                {
                     if let Some(saved) = b.saved_for_toggle.take() {
                         // Restore previously removed outfit asynchronously.
-                        let keys: Vec<Worn> = saved.into_iter().filter(|w| w.restorable()).collect();
-                        if let Some(&first) = keys.first() {
-                            if let Ok(nk) = unsafe { start_stream_exact_key(mp, first) } {
-                                b.pending = Some(PendingWear {
-                                    id,
-                                    is_preview: false,
-                                    is_restore: true,
-                                    items: Vec::new(),
-                                    exact_keys: keys,
-                                    index: 0,
-                                    current_key: Some(nk),
-                                    started_at: Instant::now(),
-                                    is_outfit: true,
-                                    toggle_restore: true,
-                                });
-                            }
+                        let keys: Vec<Worn> =
+                            saved.into_iter().filter(|w| w.restorable()).collect();
+                        if !keys.is_empty() {
+                            let mut job = new_job(id, false, true, Vec::new(), keys, true);
+                            job.toggle_restore = true;
+                            install_job(&mut b, mp, ped_ref, job);
                         } else {
                             b.snapshot.outfit_stripped = false;
                             b.results.push_back(BridgeResult {
@@ -694,7 +826,8 @@ pub unsafe fn script_tick<F, S>(
                         let removable: Vec<Worn> = worn
                             .into_iter()
                             .filter(|w| {
-                                !is_protected_body_item(w.item) && !is_protected_category(w.category)
+                                !is_protected_body_item(w.item)
+                                    && !is_protected_category(w.category)
                             })
                             .collect();
                         for piece in &removable {
@@ -725,7 +858,9 @@ pub unsafe fn script_tick<F, S>(
                 }
             }
             BridgeCmd::CancelPreview { id } => {
-                if let Some(ref mp) = mp && ped_ref[0] != 0 {
+                if let Some(ref mp) = mp
+                    && ped_ref[0] != 0
+                {
                     if let Some(p) = b.pending.take()
                         && p.is_preview
                         && let Some(k) = p.current_key
@@ -767,26 +902,14 @@ pub unsafe fn script_tick<F, S>(
                                     && !currently_worn.contains(&w.item)
                             })
                             .collect();
-                        if let Some(&first) = missing.first() {
-                            if let Ok(nk) = unsafe { start_stream_exact_key(mp, first) } {
-                                diag_log(format!(
-                                    "preview_cancel: async restoring {} replaced pieces",
-                                    missing.len()
-                                ));
-                                b.pending = Some(PendingWear {
-                                    id,
-                                    is_preview: false,
-                                    is_restore: true,
-                                    items: Vec::new(),
-                                    exact_keys: missing,
-                                    index: 0,
-                                    current_key: Some(nk),
-                                    started_at: Instant::now(),
-                                    is_outfit: false,
-                                    toggle_restore: false,
-                                });
-                                continue;
-                            }
+                        if !missing.is_empty() {
+                            diag_log(format!(
+                                "preview_cancel: async restoring {} replaced pieces",
+                                missing.len()
+                            ));
+                            let job = new_job(id, false, true, Vec::new(), missing, false);
+                            install_job(&mut b, mp, ped_ref, job);
+                            continue;
                         }
                     }
                     b.results.push_back(BridgeResult {
@@ -805,7 +928,11 @@ pub unsafe fn script_tick<F, S>(
                     });
                 }
             }
-            BridgeCmd::PreviewItem { id, item_hash, replace_hashes } => {
+            BridgeCmd::PreviewItem {
+                id,
+                item_hash,
+                replace_hashes,
+            } => {
                 start_wear_job(
                     &mut b,
                     mp.as_ref(),
@@ -819,9 +946,23 @@ pub unsafe fn script_tick<F, S>(
                 );
             }
             BridgeCmd::PreviewOutfit { id, items } => {
-                start_wear_job(&mut b, mp.as_ref(), ped_ref, id, items, Vec::new(), true, true, &mut call_native);
+                start_wear_job(
+                    &mut b,
+                    mp.as_ref(),
+                    ped_ref,
+                    id,
+                    items,
+                    Vec::new(),
+                    true,
+                    true,
+                    &mut call_native,
+                );
             }
-            BridgeCmd::EquipItem { id, item_hash, replace_hashes } => {
+            BridgeCmd::EquipItem {
+                id,
+                item_hash,
+                replace_hashes,
+            } => {
                 start_wear_job(
                     &mut b,
                     mp.as_ref(),
@@ -834,8 +975,32 @@ pub unsafe fn script_tick<F, S>(
                     &mut call_native,
                 );
             }
+            BridgeCmd::AutoLoadOutfit { id, items } => {
+                start_wear_job_mode(
+                    &mut b,
+                    mp.as_ref(),
+                    ped_ref,
+                    id,
+                    items,
+                    Vec::new(),
+                    false,
+                    true,
+                    true,
+                    &mut call_native,
+                );
+            }
             BridgeCmd::EquipOutfit { id, items } => {
-                start_wear_job(&mut b, mp.as_ref(), ped_ref, id, items, Vec::new(), false, true, &mut call_native);
+                start_wear_job(
+                    &mut b,
+                    mp.as_ref(),
+                    ped_ref,
+                    id,
+                    items,
+                    Vec::new(),
+                    false,
+                    true,
+                    &mut call_native,
+                );
             }
         }
     }
@@ -848,6 +1013,13 @@ pub enum BodySliderOp {
 }
 
 fn result_kind(p: &PendingWear) -> BridgeResultKind {
+    if p.rollback_error.is_some() {
+        return if p.is_outfit {
+            BridgeResultKind::EquipOutfit(p.items.clone())
+        } else {
+            BridgeResultKind::EquipItem(p.items.first().copied().unwrap_or(0))
+        };
+    }
     if p.toggle_restore {
         return BridgeResultKind::ToggleOutfit { stripped: false };
     }
@@ -865,24 +1037,35 @@ fn result_kind(p: &PendingWear) -> BridgeResultKind {
 unsafe fn start_stream_exact_key(mp: &MetaPed, key: Worn) -> Result<Worn, String> {
     if !unsafe { mp.resident(&key) } {
         if !unsafe { mp.request(&key) } {
-            return Err(format!("Game could not reload piece 0x{:08X}", key.item));
+            diag_log(format!(
+                "dress: initial reload request refused for 0x{:08X}; retrying",
+                key.item
+            ));
         }
     }
     Ok(key)
 }
 
-unsafe fn start_stream_piece(mp: &MetaPed, ped_ref: [u64; 2], item_hash: u32) -> Result<Worn, String> {
+unsafe fn start_stream_piece(
+    mp: &MetaPed,
+    ped_ref: [u64; 2],
+    item_hash: u32,
+) -> Result<Worn, String> {
     if ped_ref[0] == 0 {
         return Err("Player character is not available yet".into());
     }
     let ped_ptr = unsafe { mp.resolve(ped_ref) }?;
     let gender = MetaPed::ped_gender(ped_ptr);
     let Some(key) = (unsafe { mp.build_key(item_hash, gender, 0) }) else {
-        return Err(format!("Item 0x{item_hash:08X} is not compatible with this character"));
+        return Err(format!(
+            "Item 0x{item_hash:08X} is not compatible with this character"
+        ));
     };
     if !unsafe { mp.resident(&key) } {
         if !unsafe { mp.request(&key) } {
-            return Err(format!("Game could not load item 0x{item_hash:08X}"));
+            diag_log(format!(
+                "dress: initial request refused for 0x{item_hash:08X}; retrying"
+            ));
         }
     }
     Ok(key)
@@ -902,7 +1085,48 @@ fn start_wear_job<F>(
 ) where
     F: FnMut(u64, &[u64]) -> Result<[u64; 4], String>,
 {
-    let items: Vec<u32> = items.into_iter().filter(|&h| !is_protected_body_item(h)).collect();
+    start_wear_job_mode(
+        b,
+        mp,
+        ped_ref,
+        id,
+        items,
+        replace_hashes,
+        is_preview,
+        is_outfit,
+        false,
+        call_native,
+    );
+}
+
+fn wear_result_kind(is_preview: bool, is_outfit: bool, items: &[u32]) -> BridgeResultKind {
+    match (is_preview, is_outfit) {
+        (true, false) => BridgeResultKind::PreviewItem(items.first().copied().unwrap_or(0)),
+        (true, true) => BridgeResultKind::PreviewOutfit(items.to_vec()),
+        (false, false) => BridgeResultKind::EquipItem(items.first().copied().unwrap_or(0)),
+        (false, true) => BridgeResultKind::EquipOutfit(items.to_vec()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_wear_job_mode<F>(
+    b: &mut BridgeState,
+    mp: Option<&MetaPed>,
+    ped_ref: [u64; 2],
+    id: u64,
+    items: Vec<u32>,
+    replace_hashes: Vec<u32>,
+    is_preview: bool,
+    is_outfit: bool,
+    best_effort: bool,
+    call_native: &mut F,
+) where
+    F: FnMut(u64, &[u64]) -> Result<[u64; 4], String>,
+{
+    let items: Vec<u32> = items
+        .into_iter()
+        .filter(|&h| !is_protected_body_item(h))
+        .collect();
     let Some(mp) = mp else {
         b.results.push_back(BridgeResult {
             id,
@@ -923,7 +1147,33 @@ fn start_wear_job<F>(
         return;
     };
     if items.is_empty() {
+        b.results.push_back(BridgeResult {
+            id,
+            ok: false,
+            message: "No wearable pieces".into(),
+            kind: wear_result_kind(is_preview, is_outfit, &items),
+        });
         return;
+    }
+
+    if !is_preview && !best_effort {
+        let current = unsafe { worn_now(mp, ped_ref) };
+        let before = b.saved_before_preview.clone().or(current);
+        let Some(worn) = before else {
+            b.results.push_back(BridgeResult {
+                id,
+                ok: false,
+                message: "Could not read the character's current clothes".into(),
+                kind: wear_result_kind(is_preview, is_outfit, &items),
+            });
+            return;
+        };
+        b.backup = Some(CommitBackup {
+            ped: ped_ref,
+            worn,
+            committed: b.committed_streamed.clone(),
+            removed_preview: false,
+        });
     }
 
     // Snapshot worn look once before the first preview so cancel restores replaced pieces.
@@ -971,54 +1221,324 @@ fn start_wear_job<F>(
             }
             if !is_preview {
                 if let Some(k) = b.committed_streamed.remove(&conflict) {
-                    unsafe { mp.release(&k) };
-                    b.snapshot.leaked_assets_released += 1;
+                    // Commit backup retains removed assets until the commit succeeds.
+                    if b.backup.is_none() {
+                        unsafe { mp.release(&k) };
+                        b.snapshot.leaked_assets_released += 1;
+                    }
                 }
             }
         }
     }
 
-    let first = items[0];
-    match unsafe { start_stream_piece(mp, ped_ref, first) } {
-        Ok(key) => {
-            diag_log(format!(
-                "dress: queued job id={id} preview={is_preview} outfit={is_outfit} first=0x{first:08X} count={}",
-                items.len()
-            ));
-            b.pending = Some(PendingWear {
-                id,
-                is_preview,
-                is_restore: false,
-                items,
-                exact_keys: Vec::new(),
-                index: 0,
-                current_key: Some(key),
-                started_at: Instant::now(),
-                is_outfit,
-                toggle_restore: false,
-            });
-        }
+    diag_log(format!(
+        "dress: started job id={id} preview={is_preview} outfit={is_outfit} auto={best_effort} count={}",
+        items.len()
+    ));
+    let mut job = new_job(id, is_preview, false, items, Vec::new(), is_outfit);
+    job.best_effort = best_effort;
+    match unsafe { advance_job(mp, ped_ref, &mut job) } {
+        Ok(true) => b.pending = Some(job),
+        Ok(false) => finish_job(b, mp, job),
         Err(err) => {
-            diag_log(format!("dress: start failed for 0x{first:08X}: {err}"));
-            b.snapshot.last_error = Some(err.clone());
-            b.results.push_back(BridgeResult {
-                id,
-                ok: false,
-                message: err,
-                kind: if is_preview {
-                    if is_outfit {
-                        BridgeResultKind::PreviewOutfit(items)
-                    } else {
-                        BridgeResultKind::PreviewItem(first)
-                    }
-                } else if is_outfit {
-                    BridgeResultKind::EquipOutfit(items)
-                } else {
-                    BridgeResultKind::EquipItem(first)
-                },
-            });
+            diag_log(format!("dress: start failed: {err}"));
+            if !is_preview && !best_effort {
+                rollback_commit(b, mp, ped_ref, job, err, call_native);
+            } else {
+                b.snapshot.last_error = Some(err.clone());
+                b.results.push_back(BridgeResult {
+                    id,
+                    ok: false,
+                    message: err,
+                    kind: result_kind(&job),
+                });
+            }
         }
     }
+}
+
+unsafe fn worn_now(mp: &MetaPed, ped_ref: [u64; 2]) -> Option<Vec<Worn>> {
+    if ped_ref[0] == 0 {
+        return None;
+    }
+    let pp = unsafe { mp.resolve(ped_ref) }.ok()?;
+    let meta = unsafe { mp.meta(pp) }.ok()?;
+    MetaPed::worn(meta).ok()
+}
+
+fn new_job(
+    id: u64,
+    is_preview: bool,
+    is_restore: bool,
+    items: Vec<u32>,
+    exact_keys: Vec<Worn>,
+    is_outfit: bool,
+) -> PendingWear {
+    let now = Instant::now();
+    PendingWear {
+        id,
+        is_preview,
+        is_restore,
+        items,
+        exact_keys,
+        index: 0,
+        current_key: None,
+        started_at: now,
+        is_outfit,
+        toggle_restore: false,
+        best_effort: is_restore,
+        last_request: now,
+        skipped: 0,
+        rollback_error: None,
+    }
+}
+
+/// Start streaming the piece at pending.index. Best-effort jobs skip every
+/// piece that cannot be started. Ok(false) means no pieces remain.
+unsafe fn advance_job(
+    mp: &MetaPed,
+    ped_ref: [u64; 2],
+    p: &mut PendingWear,
+) -> Result<bool, String> {
+    loop {
+        let total = if p.is_restore {
+            p.exact_keys.len()
+        } else {
+            p.items.len()
+        };
+        if p.index >= total {
+            p.current_key = None;
+            return Ok(false);
+        }
+        let res = if p.is_restore {
+            unsafe { start_stream_exact_key(mp, p.exact_keys[p.index]) }
+        } else {
+            unsafe { start_stream_piece(mp, ped_ref, p.items[p.index]) }
+        };
+        match res {
+            Ok(k) => {
+                p.current_key = Some(k);
+                p.started_at = Instant::now();
+                p.last_request = p.started_at;
+                return Ok(true);
+            }
+            Err(e) => {
+                if p.best_effort || p.is_restore {
+                    diag_log(format!(
+                        "dress: job id={} skipping piece {}: {e}",
+                        p.id, p.index
+                    ));
+                    p.skipped += 1;
+                    p.index += 1;
+                } else {
+                    return Err(e);
+                }
+            }
+        }
+    }
+}
+
+fn install_job(b: &mut BridgeState, mp: &MetaPed, ped_ref: [u64; 2], mut p: PendingWear) {
+    match unsafe { advance_job(mp, ped_ref, &mut p) } {
+        Ok(true) => b.pending = Some(p),
+        Ok(false) => finish_job(b, mp, p),
+        Err(e) => unreachable_or_report(b, p, e),
+    }
+}
+
+fn unreachable_or_report(b: &mut BridgeState, p: PendingWear, e: String) {
+    diag_log(format!("dress: job id={} could not start: {e}", p.id));
+    b.snapshot.last_error = Some(e.clone());
+    b.results.push_back(BridgeResult {
+        id: p.id,
+        ok: false,
+        message: e,
+        kind: result_kind(&p),
+    });
+}
+
+fn finish_job(b: &mut BridgeState, mp: &MetaPed, p: PendingWear) {
+    b.pending = None;
+    if let Some(err) = p.rollback_error.clone() {
+        b.backup = None;
+        b.snapshot.last_error = Some(err.clone());
+        diag_log(format!(
+            "dress: rolled back failed commit id={} skipped={}",
+            p.id, p.skipped
+        ));
+        b.results.push_back(BridgeResult {
+            id: p.id,
+            ok: false,
+            message: err,
+            kind: result_kind(&p),
+        });
+        return;
+    }
+    if !p.is_preview && !p.is_restore {
+        b.saved_before_preview = None;
+        b.preview_applied_hashes.clear();
+        let to_rel: Vec<Worn> = b.preview_streamed.drain(..).collect();
+        for pk in to_rel {
+            if !b.committed_streamed.values().any(|w| *w == pk) {
+                unsafe { mp.release(&pk) };
+                b.snapshot.leaked_assets_released += 1;
+            }
+        }
+        if let Some(backup) = b.backup.take() {
+            for old in backup.committed.values() {
+                if !b.committed_streamed.values().any(|w| w == old) {
+                    unsafe { mp.release(old) };
+                    b.snapshot.leaked_assets_released += 1;
+                }
+            }
+        }
+        b.snapshot.preview_active = false;
+    }
+    if p.toggle_restore {
+        b.snapshot.outfit_stripped = false;
+    }
+    b.snapshot.last_error = None;
+    let total = if p.is_restore {
+        p.exact_keys.len()
+    } else {
+        p.items.len()
+    };
+    diag_log(format!(
+        "dress: completed job id={} preview={} restore={} best_effort={} count={total} skipped={}",
+        p.id, p.is_preview, p.is_restore, p.best_effort, p.skipped
+    ));
+    let message = if p.toggle_restore {
+        "Previous outfit restored"
+    } else if p.is_restore {
+        "Preview cancelled and previous look restored"
+    } else if p.is_preview {
+        "Preview applied"
+    } else if p.best_effort {
+        "Saved outfit loaded"
+    } else {
+        "Equipped on character"
+    };
+    // If an auto-load could not apply any piece, tell the user.
+    let all_skipped = p.best_effort && !p.is_restore && total > 0 && p.skipped >= total;
+    b.results.push_back(BridgeResult {
+        id: p.id,
+        ok: !all_skipped,
+        message: message.into(),
+        kind: result_kind(&p),
+    });
+}
+
+fn rollback_commit<F>(
+    b: &mut BridgeState,
+    mp: &MetaPed,
+    ped_ref: [u64; 2],
+    p: PendingWear,
+    err: String,
+    call_native: &mut F,
+) where
+    F: FnMut(u64, &[u64]) -> Result<[u64; 4], String>,
+{
+    b.pending = None;
+    b.snapshot.last_error = Some(err.clone());
+    let Some(backup) = b.backup.take() else {
+        b.results.push_back(BridgeResult {
+            id: p.id,
+            ok: false,
+            message: err,
+            kind: result_kind(&p),
+        });
+        return;
+    };
+    if backup.ped != ped_ref || ped_ref[0] == 0 {
+        diag_log(format!(
+            "dress: cannot roll back id={} because the character changed",
+            p.id
+        ));
+        b.results.push_back(BridgeResult {
+            id: p.id,
+            ok: false,
+            message: err,
+            kind: result_kind(&p),
+        });
+        return;
+    }
+    let pp = unsafe { mp.resolve(ped_ref) }.ok();
+    let current = unsafe { worn_now(mp, ped_ref) }.unwrap_or_default();
+
+    // Remove every outer piece added during the failed job or its preceding preview.
+    let mut remove: Vec<u32> = Vec::new();
+    for w in &current {
+        if !is_protected_body_item(w.item)
+            && !is_protected_category(w.category)
+            && !backup.worn.iter().any(|old| old.item == w.item)
+            && !remove.contains(&w.item)
+        {
+            remove.push(w.item);
+        }
+    }
+    // Game changes can be asynchronous; also remove pieces this job recorded.
+    for w in b
+        .committed_streamed
+        .values()
+        .chain(b.preview_streamed.iter())
+    {
+        if !backup.worn.iter().any(|old| old.item == w.item)
+            && !is_protected_body_item(w.item)
+            && !is_protected_category(w.category)
+            && !remove.contains(&w.item)
+            && (p.items.contains(&w.item) || b.preview_applied_hashes.contains(&w.item))
+        {
+            remove.push(w.item);
+        }
+    }
+    for item in remove {
+        let _ = call_native(TAKE_OFF_NATIVE, &args_take_off_native(ped_ref, item));
+        if let Some(pp) = pp {
+            let _ = unsafe { mp.remove_item(pp, item) };
+        }
+    }
+
+    let mut release: Vec<Worn> = b.preview_streamed.drain(..).collect();
+    release.extend(b.committed_streamed.values().copied());
+    let mut released: Vec<Worn> = Vec::new();
+    for k in release {
+        if !backup.committed.values().any(|old| *old == k) && !released.contains(&k) {
+            // Don't release an asset belonging to a previous piece that remains worn.
+            if !backup.worn.iter().any(|old| *old == k) {
+                unsafe { mp.release(&k) };
+                b.snapshot.leaked_assets_released += 1;
+            }
+            released.push(k);
+        }
+    }
+    b.committed_streamed = backup.committed.clone();
+    b.preview_applied_hashes.clear();
+    b.saved_before_preview = None;
+    b.snapshot.preview_active = false;
+
+    let after = unsafe { worn_now(mp, ped_ref) }.unwrap_or_default();
+    let mut missing: Vec<Worn> = Vec::new();
+    for w in backup.worn {
+        if !w.restorable() || is_protected_body_item(w.item) || is_protected_category(w.category) {
+            continue;
+        }
+        if !after.iter().any(|a| a.item == w.item) {
+            missing.push(w);
+        } else {
+            // A new piece may have replaced this one in a delayed game job.
+            // Reapply previous pieces sharing a category with changed pieces.
+            let touched = p.items.contains(&w.item)
+                || current
+                    .iter()
+                    .any(|c| c.category == w.category && c.item != w.item);
+            if touched && w.category != 0 {
+                missing.push(w);
+            }
+        }
+    }
+    let mut rollback = new_job(p.id, false, true, p.items, missing, p.is_outfit);
+    rollback.rollback_error = Some(err);
+    install_job(b, mp, ped_ref, rollback);
 }
 
 #[cfg(test)]

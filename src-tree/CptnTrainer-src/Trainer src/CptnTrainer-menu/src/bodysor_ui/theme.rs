@@ -98,7 +98,11 @@ pub enum HitAction {
     SelectBodyGroup(usize),
     SelectFaceSubTab(FaceSubTab),
     SelectFaceSection(usize),
-    DragSlider { target: DragTarget, x0: i32, x1: i32 },
+    DragSlider {
+        target: DragTarget,
+        x0: i32,
+        x1: i32,
+    },
     ResetSingleSlider(DragTarget),
     SaveSliders,
     CancelSliders,
@@ -144,7 +148,11 @@ pub enum HitAction {
     AdminRevokeItem(u32),
     AdminGrantOutfit(String),
     AdminResetCharacter,
-    AdminAdjustLimit { field: u8, delta: f32 },
+    AdminAdjustLimit {
+        field: u8,
+        delta: f32,
+    },
+    FocusOnly,
     // Modals & Window
     ConfirmModal,
     CloseModal,
@@ -290,7 +298,13 @@ pub fn draw_button(
     let tx = x + ((w - tw) / 2).max(4);
     let ty = baseline_center(y, h, atlas);
     draw_text_clipped(cv, atlas, tx, ty, w - 8, label, TEXT_PRI);
-    hits.push(HitBox { x0: x, y0: y, x1: x + w, y1: y + h, action });
+    hits.push(HitBox {
+        x0: x,
+        y0: y,
+        x1: x + w,
+        y1: y + h,
+        action,
+    });
 }
 
 /// Draws a crisp geometric 14x14 icon for each of the 12 navigation tabs.

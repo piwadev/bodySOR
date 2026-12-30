@@ -1,6 +1,7 @@
 //! bodySOR Appearance Studio - Modular Antialiased UI & Input Engine.
 
 pub mod actions;
+pub mod focus;
 pub mod pages_catalog;
 pub mod pages_sliders;
 pub mod pages_system;
@@ -11,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use bodysor_core::catalog::Catalog;
 use bodysor_core::economy::outfit_effective_price;
-use bodysor_core::nav::{FocusRect, ListScroll, NavDir, move_focus};
+use bodysor_core::nav::{ListScroll, NavDir};
 use bodysor_core::preview::PreviewController;
 use bodysor_core::state::{BodySorState, CharacterId};
 use bodysor_core::storage::{load_state, try_auto_migrate_visesor};
@@ -22,8 +23,11 @@ use crate::paint::{Canvas, Layers};
 #[cfg(windows)]
 use crate::game::bodysor_bridge::{self, BridgeCmd};
 
-pub use theme::{AdminSubTab, DragTarget, FaceSubTab, HitAction, HitBox, ModalKind, OutfitsSubTab, SliderSubTab, StudioFonts};
 use theme::*;
+pub use theme::{
+    AdminSubTab, DragTarget, FaceSubTab, HitAction, HitBox, ModalKind, OutfitsSubTab, SliderSubTab,
+    StudioFonts,
+};
 
 pub type FilterCacheKey = (
     MainTab,
@@ -38,14 +42,41 @@ pub type FilterCacheKey = (
 
 /// Maximum time to wait for a script-thread equip/purchase command before timing out.
 const PENDING_COMMIT_TIMEOUT: Duration = Duration::from_secs(6);
+
+impl PendingCommit {
+    pub fn id(&self) -> u64 {
+        match self {
+            Self::Item { cmd_id, .. } | Self::Outfit { cmd_id, .. } => *cmd_id,
+        }
+    }
+    fn timeout(&self) -> Duration {
+        let pieces = match self {
+            Self::Item { .. } => 1,
+            Self::Outfit { items, .. } => items.len().max(1),
+        };
+        PENDING_COMMIT_TIMEOUT.saturating_mul(pieces.min(u32::MAX as usize) as u32)
+            + Duration::from_secs(2)
+    }
+}
 /// Key-repeat initial delay & repeat interval for held navigation and Backspace.
 const REPEAT_INITIAL_MS: u64 = 380;
 const REPEAT_STEP_MS: u64 = 55;
 
 #[derive(Clone, Debug)]
 pub enum PendingCommit {
-    Item { cmd_id: u64, item_id: u32, buy: bool, created_at: Instant },
-    Outfit { cmd_id: u64, outfit_id: String, items: Vec<u32>, buy: bool, created_at: Instant },
+    Item {
+        cmd_id: u64,
+        item_id: u32,
+        buy: bool,
+        created_at: Instant,
+    },
+    Outfit {
+        cmd_id: u64,
+        outfit_id: String,
+        items: Vec<u32>,
+        buy: bool,
+        created_at: Instant,
+    },
 }
 
 pub struct BodySorStudio {
@@ -98,6 +129,9 @@ pub struct BodySorStudio {
     pub hits: Vec<HitBox>,
     pub hovered_hit: Option<usize>,
     pub focused_hit: Option<usize>,
+    pub focus_state: focus::FocusState,
+    pub list_context: String,
+    pub expired_commits: Vec<PendingCommit>,
     pub version: u64,
     pub last_scale: f32,
     // Live game state
@@ -121,6 +155,9 @@ pub struct BodySorStudio {
     pub last_tick: Instant,
     pub keys_prev: [bool; 256],
     pub pad_prev: u16,
+    pub pad_repeat: u16,
+    pub pad_repeat_at: Instant,
+    pub suppress_open_until_release: bool,
 }
 
 fn default_data_dir() -> PathBuf {
@@ -188,6 +225,9 @@ impl BodySorStudio {
             hits: Vec::new(),
             hovered_hit: None,
             focused_hit: None,
+            focus_state: focus::FocusState::default(),
+            list_context: String::new(),
+            expired_commits: Vec::new(),
             version: 1,
             last_scale: 1.0,
             game_connected: false,
@@ -209,6 +249,9 @@ impl BodySorStudio {
             last_tick: now,
             keys_prev: [false; 256],
             pad_prev: 0,
+            pad_repeat: 0,
+            pad_repeat_at: now,
+            suppress_open_until_release: false,
         };
         s.load_sliders_from_profile();
         s
@@ -220,7 +263,9 @@ impl BodySorStudio {
         self.last_tick = now;
         self.elapsed_ms = self.elapsed_ms.saturating_add(dt);
 
-        let act = self.preview.tick(self.state.settings.preview_while_browsing, self.elapsed_ms);
+        let act = self
+            .preview
+            .tick(self.state.settings.preview_while_browsing, self.elapsed_ms);
         self.apply_preview_action(act);
 
         if let Some((_, _, at)) = self.toast {
@@ -230,16 +275,45 @@ impl BodySorStudio {
             }
         }
 
-        // Expire stale pending commits so UI never hangs if a bridge command was dropped.
-        let before = self.pending_commits.len();
-        self.pending_commits.retain(|p| {
-            let at = match p {
-                PendingCommit::Item { created_at, .. } | PendingCommit::Outfit { created_at, .. } => *created_at,
+        // Consume completed results first, including late successes, so a
+        // successful purchase is always charged and persisted.
+        #[cfg(windows)]
+        self.drain_bridge_results();
+
+        let mut expired = Vec::new();
+        let waiting = std::mem::take(&mut self.pending_commits);
+        for p in waiting {
+            let at = match &p {
+                PendingCommit::Item { created_at, .. }
+                | PendingCommit::Outfit { created_at, .. } => *created_at,
             };
-            now.duration_since(at) < PENDING_COMMIT_TIMEOUT
-        });
-        if self.pending_commits.len() < before {
-            self.toast("Game bridge command timed out — please retry", true);
+            let overdue = now.duration_since(at) >= p.timeout();
+            #[cfg(windows)]
+            let expire = overdue
+                && !bodysor_bridge::still_working_on(p.id())
+                && bodysor_bridge::expire_commit(p.id());
+            #[cfg(not(windows))]
+            let expire = overdue;
+            if expire {
+                expired.push(p);
+            } else {
+                self.pending_commits.push(p);
+            }
+        }
+        if !expired.is_empty() {
+            for p in &expired {
+                let detail = format!("ui: clothing change id={} timed out", p.id());
+                #[cfg(windows)]
+                bodysor_bridge::diag_log(detail);
+                #[cfg(not(windows))]
+                let _ = detail;
+            }
+            // Retain timed-out requests so an eventual success is still recorded.
+            self.expired_commits.append(&mut expired);
+            self.toast(
+                "The change took too long. Please wait a moment before trying again.",
+                true,
+            );
         }
 
         if crate::debug_report::take_save_request() {
@@ -304,12 +378,20 @@ impl BodySorStudio {
         }
     }
 
+    /// Normal end-of-tick sampling preserves the timer for held keys.
     #[cfg(windows)]
-    fn snapshot_keys(&mut self) {
+    fn record_keys(&mut self) {
         for vk in 0..256usize {
             self.keys_prev[vk] = crate::poll::down(vk as u8);
         }
+    }
+
+    /// Mode transitions suppress keys already held until they are pressed again.
+    #[cfg(windows)]
+    fn snapshot_keys(&mut self) {
+        self.record_keys();
         self.repeat_vk = None;
+        self.pad_repeat = 0;
     }
 
     /// Returns true on rising edge OR key-repeat for a held key.
@@ -336,9 +418,11 @@ impl BodySorStudio {
         let total = self.last_list_total;
         let vis = self.last_list_visible;
         match self.tab {
-            MainTab::Wardrobe | MainTab::Store | MainTab::Hairstyles | MainTab::Makeup | MainTab::Accessories => {
-                self.item_scroll.wheel(delta_rows, total, vis)
-            }
+            MainTab::Wardrobe
+            | MainTab::Store
+            | MainTab::Hairstyles
+            | MainTab::Makeup
+            | MainTab::Accessories => self.item_scroll.wheel(delta_rows, total, vis),
             MainTab::FaceDetails => {
                 if self.face_subtab == FaceSubTab::Morphs {
                     self.slider_scroll.wheel(delta_rows, total, vis)
@@ -354,41 +438,13 @@ impl BodySorStudio {
         }
     }
 
-    fn focus_rects(&self) -> Vec<FocusRect> {
-        self.hits
-            .iter()
-            .map(|h| FocusRect { x0: h.x0, y0: h.y0, x1: h.x1, y1: h.y1 })
-            .collect()
-    }
-
-    fn step_focus(&mut self, dir: NavDir) {
-        let rects = self.focus_rects();
-        let next = move_focus(&rects, self.focused_hit, dir);
-        if next != self.focused_hit {
-            self.focused_hit = next;
-            if let Some(fi) = next
-                && let Some(hb) = self.hits.get(fi).cloned()
-            {
-                if let HitAction::SelectItemRow(idx) = hb.action {
-                    self.item_cursor = idx;
-                    self.item_scroll.ensure_visible(idx, self.last_list_total, self.last_list_visible);
-                    let items = self.filtered_items_cached();
-                    if let Some(&id) = items.get(idx) {
-                        self.trigger_focus_preview(id);
-                    }
-                } else if let HitAction::SelectOutfitRow(idx) = hb.action {
-                    self.outfit_cursor = idx;
-                    self.outfit_scroll.ensure_visible(idx, self.last_list_total, self.last_list_visible);
-                }
-            }
-            self.version = self.version.wrapping_add(1);
-        }
-    }
-
     #[cfg(windows)]
     pub fn poll_input(&mut self, pads: &mut crate::poll::Pads) {
         use crate::knobs;
         let now = Instant::now();
+        let pad_bits = pads.buttons();
+        let pad_edge = pad_bits & !self.pad_prev;
+        self.pad_prev = pad_bits;
 
         // Point #4: Gate ALL input on game window focus.
         if !crate::poll::focused() {
@@ -402,11 +458,20 @@ impl BodySorStudio {
         // Global open/close key (default F3)
         let open_vk = self.state.settings.open_key.clamp(1, 254) as u8;
         let open_down = crate::poll::down(open_vk);
-        if open_down && !self.open_key_was_down && !self.rebinding_open_key {
+        if !open_down {
+            self.suppress_open_until_release = false;
+        }
+        if open_down
+            && !self.open_key_was_down
+            && !self.rebinding_open_key
+            && !self.suppress_open_until_release
+        {
             if self.open {
                 self.execute_hit(HitAction::CloseMenu);
             } else {
                 self.open = true;
+                self.focus_state.reset = true;
+                self.version = self.version.wrapping_add(1);
                 knobs::set_bodysor_open(true);
                 self.push_camera();
                 self.version = self.version.wrapping_add(1);
@@ -436,20 +501,35 @@ impl BodySorStudio {
         // Key rebinding mode
         if self.rebinding_open_key {
             knobs::set_typing(true);
+            if (pad_edge & 0x2000) != 0 {
+                self.rebinding_open_key = false;
+                knobs::set_typing(false);
+                self.version = self.version.wrapping_add(1);
+                self.snapshot_keys();
+                return;
+            }
             for vk in 0x08u8..=0xFEu8 {
                 let d = crate::poll::down(vk);
                 if d && !self.keys_prev[vk as usize] {
                     if vk != 0x1B {
                         self.state.settings.open_key = u32::from(vk);
                         self.persist();
-                        self.toast(format!("Menu key bound to {}", vk_label(u32::from(vk))), false);
+                        self.toast(
+                            format!("Menu key bound to {}", vk_label(u32::from(vk))),
+                            false,
+                        );
                     }
                     self.rebinding_open_key = false;
                     knobs::set_typing(false);
+                    let bound = self.state.settings.open_key.clamp(1, 254) as u8;
+                    self.open_key_was_down = crate::poll::down(bound);
+                    self.suppress_open_until_release = self.open_key_was_down;
                     self.version = self.version.wrapping_add(1);
                     break;
                 }
             }
+            let bound = self.state.settings.open_key.clamp(1, 254) as u8;
+            self.open_key_was_down = crate::poll::down(bound);
             self.snapshot_keys();
             return;
         }
@@ -525,10 +605,35 @@ impl BodySorStudio {
         knobs::set_typing(typing_active);
 
         if typing_active {
+            if (pad_edge & (0x2000 | 0x1000)) != 0 {
+                let cancel = (pad_edge & 0x2000) != 0;
+                if typing_modal {
+                    self.execute_hit(if cancel {
+                        HitAction::CloseModal
+                    } else {
+                        HitAction::ConfirmModal
+                    });
+                } else {
+                    if cancel && !self.search_query.is_empty() {
+                        self.search_query.clear();
+                        self.item_cursor = 0;
+                        self.item_scroll.offset = 0;
+                    }
+                    self.search_focused = false;
+                    self.version = self.version.wrapping_add(1);
+                }
+                knobs::set_typing(false);
+                self.snapshot_keys();
+                return;
+            }
             let shift_held = crate::poll::down(0x10);
             let bs_fire = self.key_edge_or_repeat(0x08, now);
             if bs_fire {
-                let target = if typing_modal { &mut self.text_buf } else { &mut self.search_query };
+                let target = if typing_modal {
+                    &mut self.text_buf
+                } else {
+                    &mut self.search_query
+                };
                 if target.pop().is_some() {
                     self.version = self.version.wrapping_add(1);
                 }
@@ -563,23 +668,49 @@ impl BodySorStudio {
                         return;
                     }
                     0x20 => {
-                        let target = if typing_modal { &mut self.text_buf } else { &mut self.search_query };
-                        if target.len() < 48 { target.push(' '); self.version = self.version.wrapping_add(1); }
+                        let target = if typing_modal {
+                            &mut self.text_buf
+                        } else {
+                            &mut self.search_query
+                        };
+                        if target.len() < 48 {
+                            target.push(' ');
+                            self.version = self.version.wrapping_add(1);
+                        }
                     }
                     0x30..=0x39 => {
-                        let target = if typing_modal { &mut self.text_buf } else { &mut self.search_query };
-                        if target.len() < 48 { target.push(vk as char); self.version = self.version.wrapping_add(1); }
+                        let target = if typing_modal {
+                            &mut self.text_buf
+                        } else {
+                            &mut self.search_query
+                        };
+                        if target.len() < 48 {
+                            target.push(vk as char);
+                            self.version = self.version.wrapping_add(1);
+                        }
                     }
                     0x41..=0x5A => {
-                        let target = if typing_modal { &mut self.text_buf } else { &mut self.search_query };
+                        let target = if typing_modal {
+                            &mut self.text_buf
+                        } else {
+                            &mut self.search_query
+                        };
                         if target.len() < 48 {
-                            let ch = if shift_held { vk as char } else { (vk + 32) as char };
+                            let ch = if shift_held {
+                                vk as char
+                            } else {
+                                (vk + 32) as char
+                            };
                             target.push(ch);
                             self.version = self.version.wrapping_add(1);
                         }
                     }
                     0xBD => {
-                        let target = if typing_modal { &mut self.text_buf } else { &mut self.search_query };
+                        let target = if typing_modal {
+                            &mut self.text_buf
+                        } else {
+                            &mut self.search_query
+                        };
                         if target.len() < 48 {
                             target.push(if shift_held { '_' } else { '-' });
                             self.version = self.version.wrapping_add(1);
@@ -588,19 +719,34 @@ impl BodySorStudio {
                     _ => {}
                 }
             }
-            self.snapshot_keys();
+            self.record_keys();
             return;
         }
 
         // Point #5: Full Keyboard & Controller navigation over every page, slider, tab, camera & modal!
-        let pad_bits = pads.buttons();
-        let pad_edge = pad_bits & !self.pad_prev;
-        self.pad_prev = pad_bits;
+        // Held D-pad directions repeat with the same timing as keyboard navigation.
+        let dpad = pad_bits & 0x000F;
+        let mut pad_nav = pad_edge;
+        if (pad_edge & 0x000F) != 0 {
+            let pressed = pad_edge & 0x000F;
+            self.pad_repeat = pressed & pressed.wrapping_neg();
+            self.pad_repeat_at = now + Duration::from_millis(REPEAT_INITIAL_MS);
+        } else if self.pad_repeat != 0 {
+            if dpad & self.pad_repeat == 0 {
+                self.pad_repeat = 0;
+            } else if now >= self.pad_repeat_at {
+                pad_nav |= self.pad_repeat;
+                self.pad_repeat_at = now + Duration::from_millis(REPEAT_STEP_MS);
+            }
+        }
 
         let key_edge = |vk: u8, prev: &[bool; 256]| crate::poll::down(vk) && !prev[vk as usize];
 
         // Esc / Backspace / Pad B: close modal or close menu
-        if key_edge(0x1B, &self.keys_prev) || key_edge(0x08, &self.keys_prev) || (pad_edge & 0x2000) != 0 {
+        if key_edge(0x1B, &self.keys_prev)
+            || key_edge(0x08, &self.keys_prev)
+            || (pad_edge & 0x2000) != 0
+        {
             if self.modal != ModalKind::None {
                 self.execute_hit(HitAction::CloseModal);
             } else {
@@ -611,17 +757,21 @@ impl BodySorStudio {
         }
 
         // Enter / Space / Pad A: activate focused control or confirm modal
-        if key_edge(0x0D, &self.keys_prev) || key_edge(0x20, &self.keys_prev) || (pad_edge & 0x1000) != 0 {
+        if key_edge(0x0D, &self.keys_prev)
+            || key_edge(0x20, &self.keys_prev)
+            || (pad_edge & 0x1000) != 0
+        {
             if self.modal != ModalKind::None {
                 self.execute_hit(HitAction::ConfirmModal);
-            } else if let Some(fi) = self.focused_hit
+            } else if !self.focus_is_stale()
+                && self.focus_state.pending_row.is_none()
+                && let Some(fi) = self.focused_hit
                 && let Some(hb) = self.hits.get(fi).cloned()
             {
-                self.execute_hit(hb.action);
-            } else {
-                let items = self.filtered_items_cached();
-                if let Some(&id) = items.get(self.item_cursor) {
-                    self.execute_hit(HitAction::PrimaryItemAction(id));
+                if let HitAction::DragSlider { .. } = hb.action {
+                    // Sliders are adjusted with Left/Right; confirming keeps the current value.
+                } else {
+                    self.execute_hit(hb.action);
                 }
             }
             self.snapshot_keys();
@@ -633,13 +783,19 @@ impl BodySorStudio {
             let prev_tab = key_edge(0x51, &self.keys_prev) || (pad_edge & 0x0100) != 0; // Q / LB
             let next_tab = key_edge(0x45, &self.keys_prev) || (pad_edge & 0x0200) != 0; // E / RB
             if prev_tab {
-                let pos = MainTab::ALL.iter().position(|&t| t == self.tab).unwrap_or(0);
+                let pos = MainTab::ALL
+                    .iter()
+                    .position(|&t| t == self.tab)
+                    .unwrap_or(0);
                 let prev_t = MainTab::ALL[(pos + MainTab::ALL.len() - 1) % MainTab::ALL.len()];
                 self.execute_hit(HitAction::SelectTab(prev_t));
                 self.snapshot_keys();
                 return;
             } else if next_tab {
-                let pos = MainTab::ALL.iter().position(|&t| t == self.tab).unwrap_or(0);
+                let pos = MainTab::ALL
+                    .iter()
+                    .position(|&t| t == self.tab)
+                    .unwrap_or(0);
                 let next_t = MainTab::ALL[(pos + 1) % MainTab::ALL.len()];
                 self.execute_hit(HitAction::SelectTab(next_t));
                 self.snapshot_keys();
@@ -658,6 +814,11 @@ impl BodySorStudio {
             }
         }
 
+        if self.focus_is_stale() {
+            self.record_keys();
+            return;
+        }
+
         // Focused slider Left / Right adjustment with key repeat!
         let focused_slider = self.focused_hit.and_then(|fi| {
             self.hits.get(fi).and_then(|hb| match hb.action {
@@ -666,10 +827,10 @@ impl BodySorStudio {
             })
         });
 
-        let up = self.key_edge_or_repeat(0x26, now) || (pad_edge & 0x0001) != 0;
-        let down = self.key_edge_or_repeat(0x28, now) || (pad_edge & 0x0002) != 0;
-        let left = self.key_edge_or_repeat(0x25, now) || (pad_edge & 0x0004) != 0;
-        let right = self.key_edge_or_repeat(0x27, now) || (pad_edge & 0x0008) != 0;
+        let up = self.key_edge_or_repeat(0x26, now) || (pad_nav & 0x0001) != 0;
+        let down = self.key_edge_or_repeat(0x28, now) || (pad_nav & 0x0002) != 0;
+        let left = self.key_edge_or_repeat(0x25, now) || (pad_nav & 0x0004) != 0;
+        let right = self.key_edge_or_repeat(0x27, now) || (pad_nav & 0x0008) != 0;
         let tab_key = self.key_edge_or_repeat(0x09, now);
 
         if let Some(target) = focused_slider {
@@ -701,7 +862,15 @@ impl BodySorStudio {
         }
     }
 
+    fn focus_is_stale(&self) -> bool {
+        self.hits.is_empty()
+            || self.focus_state.reset
+            || self.focus_state.context != self.focus_context()
+    }
+
     pub fn paint(&mut self, width: u32, height: u32, fonts: &StudioFonts) -> Layers {
+        let preview_after_scroll = self.focus_state.pending_row.is_some();
+        self.begin_focus_paint();
         self.hits.clear();
         self.last_scale = fonts.scale;
         let s = fonts.scale;
@@ -711,7 +880,8 @@ impl BodySorStudio {
 
         // Left-anchored studio panel (~43% of viewport width) so the character stands unobstructed on the right.
         let margin = sc(22.0, s);
-        let panel_w = ((width as f32 * 0.43).round() as i32).clamp(sc(660.0, s), (width as i32 - margin * 2).max(sc(660.0, s)));
+        let panel_w = ((width as f32 * 0.43).round() as i32)
+            .clamp(sc(660.0, s), (width as i32 - margin * 2).max(sc(660.0, s)));
         let panel_h = (height as i32 - margin * 2).max(sc(520.0, s));
         let px = margin;
         let py = margin;
@@ -740,20 +910,54 @@ impl BodySorStudio {
         } else {
             format!("{who}  |  ${bal}")
         };
-        cv.text(&fonts.small, sub_x, baseline_center(hdr_y, hdr_h, &fonts.small), &bal_txt, TEXT_SEC);
+        cv.text(
+            &fonts.small,
+            sub_x,
+            baseline_center(hdr_y, hdr_h, &fonts.small),
+            &bal_txt,
+            TEXT_SEC,
+        );
 
         // Header right: Preview while browsing toggle + Close button
         let close_w = sc(30.0, s);
         let close_h = sc(28.0, s);
         let close_x = px + panel_w - pad - close_w;
         let close_y = hdr_y + (hdr_h - close_h) / 2;
-        draw_button(&mut cv, &mut self.hits, &fonts.small, close_x, close_y, close_w, close_h, "X", false, mx >= close_x && mx < close_x + close_w && my >= close_y && my < close_y + close_h, HitAction::CloseMenu);
+        draw_button(
+            &mut cv,
+            &mut self.hits,
+            &fonts.small,
+            close_x,
+            close_y,
+            close_w,
+            close_h,
+            "X",
+            false,
+            mx >= close_x && mx < close_x + close_w && my >= close_y && my < close_y + close_h,
+            HitAction::CloseMenu,
+        );
 
         let pwb_on = self.state.settings.preview_while_browsing;
-        let pwb_lbl = if pwb_on { "Preview: ON" } else { "Preview: OFF" };
+        let pwb_lbl = if pwb_on {
+            "Preview: ON"
+        } else {
+            "Preview: OFF"
+        };
         let pwb_w = sc(112.0, s);
         let pwb_x = close_x - pwb_w - sc(8.0, s);
-        draw_button(&mut cv, &mut self.hits, &fonts.small, pwb_x, close_y, pwb_w, close_h, pwb_lbl, pwb_on, mx >= pwb_x && mx < pwb_x + pwb_w && my >= close_y && my < close_y + close_h, HitAction::TogglePreviewWhileBrowsing);
+        draw_button(
+            &mut cv,
+            &mut self.hits,
+            &fonts.small,
+            pwb_x,
+            close_y,
+            pwb_w,
+            close_h,
+            pwb_lbl,
+            pwb_on,
+            mx >= pwb_x && mx < pwb_x + pwb_w && my >= close_y && my < close_y + close_h,
+            HitAction::TogglePreviewWhileBrowsing,
+        );
 
         // Body area split: Left Navigation Rail (12 tabs) + Main Content
         let foot_h = sc(46.0, s);
@@ -764,7 +968,8 @@ impl BodySorStudio {
         fill_rect(&mut cv, px + 1, body_y, rail_w, body_h, BG_RAIL);
         fill_rect(&mut cv, px + 1 + rail_w, body_y, 1, body_h, BORDER);
 
-        let tab_h = ((body_h - sc(12.0, s)) / MainTab::ALL.len() as i32).clamp(sc(28.0, s), sc(42.0, s));
+        let tab_h =
+            ((body_h - sc(12.0, s)) / MainTab::ALL.len() as i32).clamp(sc(28.0, s), sc(42.0, s));
         for (i, &tab) in MainTab::ALL.iter().enumerate() {
             let ty = body_y + sc(6.0, s) + (i as i32) * tab_h;
             let active = self.tab == tab;
@@ -776,11 +981,44 @@ impl BodySorStudio {
                 fill_rect(&mut cv, px + 1, ty + 1, rail_w - 2, tab_h - 2, BG_HOVER);
             }
             let ico_sz = sc(13.0, s).max(10);
-            let ico_col = if active { RED_BRIGHT } else if hov { TEXT_PRI } else { TEXT_MUTED };
-            draw_tab_icon(&mut cv, tab, px + sc(12.0, s), ty + (tab_h - ico_sz) / 2, ico_sz, ico_col);
-            let lbl_col = if active { TEXT_PRI } else if hov { TEXT_PRI } else { TEXT_SEC };
-            draw_text_clipped(&mut cv, &fonts.small, px + sc(32.0, s), baseline_center(ty, tab_h, &fonts.small), rail_w - sc(38.0, s), tab_display_label(tab), lbl_col);
-            self.hits.push(HitBox { x0: px + 1, y0: ty, x1: px + 1 + rail_w, y1: ty + tab_h, action: HitAction::SelectTab(tab) });
+            let ico_col = if active {
+                RED_BRIGHT
+            } else if hov {
+                TEXT_PRI
+            } else {
+                TEXT_MUTED
+            };
+            draw_tab_icon(
+                &mut cv,
+                tab,
+                px + sc(12.0, s),
+                ty + (tab_h - ico_sz) / 2,
+                ico_sz,
+                ico_col,
+            );
+            let lbl_col = if active {
+                TEXT_PRI
+            } else if hov {
+                TEXT_PRI
+            } else {
+                TEXT_SEC
+            };
+            draw_text_clipped(
+                &mut cv,
+                &fonts.small,
+                px + sc(32.0, s),
+                baseline_center(ty, tab_h, &fonts.small),
+                rail_w - sc(38.0, s),
+                tab_display_label(tab),
+                lbl_col,
+            );
+            self.hits.push(HitBox {
+                x0: px + 1,
+                y0: ty,
+                x1: px + 1 + rail_w,
+                y1: ty + tab_h,
+                action: HitAction::SelectTab(tab),
+            });
         }
 
         // Main page content area
@@ -789,9 +1027,14 @@ impl BodySorStudio {
         let cw = (px + panel_w - cx - sc(12.0, s)).max(sc(200.0, s));
         let ch = (body_h - sc(18.0, s)).max(sc(160.0, s));
 
+        self.focus_state.content_start = self.hits.len();
         match self.tab {
             MainTab::Overview => self.paint_overview(&mut cv, cx, cy, cw, ch, fonts),
-            MainTab::Wardrobe | MainTab::Store | MainTab::Hairstyles | MainTab::Makeup | MainTab::Accessories => {
+            MainTab::Wardrobe
+            | MainTab::Store
+            | MainTab::Hairstyles
+            | MainTab::Makeup
+            | MainTab::Accessories => {
                 self.paint_catalog_page(&mut cv, cx, cy, cw, ch, fonts);
             }
             MainTab::Outfits => self.paint_outfits(&mut cv, cx, cy, cw, ch, fonts),
@@ -802,6 +1045,9 @@ impl BodySorStudio {
             MainTab::Admin => self.paint_admin(&mut cv, cx, cy, cw, ch, fonts),
         }
 
+        self.end_list_rows();
+        self.focus_state.content_end = self.hits.len();
+
         // Footer camera bar
         let fy = py + panel_h - foot_h;
         fill_rect(&mut cv, px + 1, fy, panel_w - 2, foot_h - 1, BG_RAIL);
@@ -809,7 +1055,13 @@ impl BodySorStudio {
         let cbh = sc(26.0, s);
         let cby = fy + (foot_h - cbh) / 2;
         let mut cbx = px + pad;
-        cv.text(&fonts.small, cbx, baseline_center(cby, cbh, &fonts.small), "CAMERA", TEXT_MUTED);
+        cv.text(
+            &fonts.small,
+            cbx,
+            baseline_center(cby, cbh, &fonts.small),
+            "CAMERA",
+            TEXT_MUTED,
+        );
         cbx += sc(56.0, s);
         for (preset, lbl, w_p) in [
             (CameraPreset::FullBody, "Full", sc(46.0, s)),
@@ -818,7 +1070,19 @@ impl BodySorStudio {
             (CameraPreset::Back, "Back", sc(48.0, s)),
             (CameraPreset::FaceCloseUp, "Face", sc(48.0, s)),
         ] {
-            draw_button(&mut cv, &mut self.hits, &fonts.small, cbx, cby, w_p, cbh, lbl, self.cam_preset == preset, mx >= cbx && mx < cbx + w_p && my >= cby && my < cby + cbh, HitAction::SelectCameraPreset(preset));
+            draw_button(
+                &mut cv,
+                &mut self.hits,
+                &fonts.small,
+                cbx,
+                cby,
+                w_p,
+                cbh,
+                lbl,
+                self.cam_preset == preset,
+                mx >= cbx && mx < cbx + w_p && my >= cby && my < cby + cbh,
+                HitAction::SelectCameraPreset(preset),
+            );
             cbx += w_p + sc(4.0, s);
         }
 
@@ -832,7 +1096,19 @@ impl BodySorStudio {
         ] {
             let bw = sc(34.0, s);
             rbx -= bw;
-            draw_button(&mut cv, &mut self.hits, &fonts.small, rbx, cby, bw, cbh, lbl, false, mx >= rbx && mx < rbx + bw && my >= cby && my < cby + cbh, act);
+            draw_button(
+                &mut cv,
+                &mut self.hits,
+                &fonts.small,
+                rbx,
+                cby,
+                bw,
+                cbh,
+                lbl,
+                false,
+                mx >= rbx && mx < rbx + bw && my >= cby && my < cby + cbh,
+                act,
+            );
             rbx -= sc(4.0, s);
         }
 
@@ -842,14 +1118,41 @@ impl BodySorStudio {
             let th = sc(34.0, s);
             let tx = px + (panel_w - tw) / 2;
             let ty = fy - th - sc(10.0, s);
-            fill_rect(&mut cv, tx, ty, tw, th, if is_err { RED_DIM } else { BG_ELEVATED });
-            stroke_rect(&mut cv, tx, ty, tw, th, if is_err { RED_BRIGHT } else { GREEN });
-            draw_text_clipped(&mut cv, &fonts.body, tx + sc(14.0, s), ty + (th - fonts.body.height() as i32) / 2, tw - sc(24.0, s), msg, TEXT_PRI);
+            fill_rect(
+                &mut cv,
+                tx,
+                ty,
+                tw,
+                th,
+                if is_err { RED_DIM } else { BG_ELEVATED },
+            );
+            stroke_rect(
+                &mut cv,
+                tx,
+                ty,
+                tw,
+                th,
+                if is_err { RED_BRIGHT } else { GREEN },
+            );
+            draw_text_clipped(
+                &mut cv,
+                &fonts.body,
+                tx + sc(14.0, s),
+                ty + (th - fonts.body.height() as i32) / 2,
+                tw - sc(24.0, s),
+                msg,
+                TEXT_PRI,
+            );
         }
 
         // Modal dialog overlay
+        self.focus_state.modal_start = self.hits.len();
         if self.modal != ModalKind::None {
             self.paint_modal(&mut cv, px, py, panel_w, panel_h, fonts);
+        }
+        self.end_focus_paint(&mut cv);
+        if preview_after_scroll && self.modal == ModalKind::None {
+            self.resolve_pending_list_preview();
         }
 
         let px = std::sync::Arc::new(cv.px);
@@ -869,7 +1172,15 @@ impl BodySorStudio {
         }
     }
 
-    fn paint_modal(&mut self, cv: &mut Canvas, px: i32, py: i32, pw: i32, ph: i32, fonts: &StudioFonts) {
+    fn paint_modal(
+        &mut self,
+        cv: &mut Canvas,
+        px: i32,
+        py: i32,
+        pw: i32,
+        ph: i32,
+        fonts: &StudioFonts,
+    ) {
         let s = fonts.scale;
         let mx = self.last_mouse.0;
         let my = self.last_mouse.1;
@@ -883,39 +1194,108 @@ impl BodySorStudio {
 
         let (title, desc, has_input, confirm_lbl) = match &self.modal {
             ModalKind::ConfirmPurchaseItem(id) => {
-                let name = self.catalog.get(*id).map_or("Item".to_string(), |i| i.display_name());
+                let name = self
+                    .catalog
+                    .get(*id)
+                    .map_or("Item".to_string(), |i| i.display_name());
                 let price = self.catalog.get(*id).map_or(0, |i| i.base_price);
-                ("Confirm Purchase".to_string(), format!("Buy '{name}' for ${price}? (Balance: ${})", self.state.wallet_balance), false, "Confirm Buy")
+                (
+                    "Confirm Purchase".to_string(),
+                    format!(
+                        "Buy '{name}' for ${price}? (Balance: ${})",
+                        self.state.wallet_balance
+                    ),
+                    false,
+                    "Confirm Buy",
+                )
             }
             ModalKind::ConfirmPurchaseOutfit(oid) => {
-                let name = self.catalog.outfit_by_id(oid).map_or("Outfit".to_string(), |o| o.name.clone());
+                let name = self
+                    .catalog
+                    .outfit_by_id(oid)
+                    .map_or("Outfit".to_string(), |o| o.name.clone());
                 let price = outfit_effective_price(&self.state, &self.catalog, oid);
-                ("Confirm Outfit Purchase".to_string(), format!("Buy '{name}' for ${price}? (Balance: ${})", self.state.wallet_balance), false, "Confirm Buy")
+                (
+                    "Confirm Outfit Purchase".to_string(),
+                    format!(
+                        "Buy '{name}' for ${price}? (Balance: ${})",
+                        self.state.wallet_balance
+                    ),
+                    false,
+                    "Confirm Buy",
+                )
             }
-            ModalKind::NewOutfitName => ("Save Custom Outfit".to_string(), "Enter a name for your custom outfit:".to_string(), true, "Save"),
-            ModalKind::RenameOutfit(_) => ("Rename Custom Outfit".to_string(), "Enter a new name:".to_string(), true, "Rename"),
-            ModalKind::SaveCharName => ("Save Appearance Snapshot".to_string(), "Enter a name for this saved look:".to_string(), true, "Save"),
-            ModalKind::AdminPinEntry => ("Unlock Management".to_string(), "Enter your local Management PIN:".to_string(), true, "Unlock"),
-            ModalKind::AdminSetPin => ("Set Management PIN".to_string(), "Enter 4-16 chars (or leave blank for local toggle):".to_string(), true, "Save PIN"),
-            ModalKind::AdminEditPrice(_) => ("Edit Item Price".to_string(), "Enter new store price in dollars:".to_string(), true, "Update"),
+            ModalKind::NewOutfitName => (
+                "Save Custom Outfit".to_string(),
+                "Enter a name for your custom outfit:".to_string(),
+                true,
+                "Save",
+            ),
+            ModalKind::RenameOutfit(_) => (
+                "Rename Custom Outfit".to_string(),
+                "Enter a new name:".to_string(),
+                true,
+                "Rename",
+            ),
+            ModalKind::SaveCharName => (
+                "Save Appearance Snapshot".to_string(),
+                "Enter a name for this saved look:".to_string(),
+                true,
+                "Save",
+            ),
+            ModalKind::AdminPinEntry => (
+                "Unlock Management".to_string(),
+                "Enter your local Management PIN:".to_string(),
+                true,
+                "Unlock",
+            ),
+            ModalKind::AdminSetPin => (
+                "Set Management PIN".to_string(),
+                "Enter 4-16 chars (or leave blank for local toggle):".to_string(),
+                true,
+                "Save PIN",
+            ),
+            ModalKind::AdminEditPrice(_) => (
+                "Edit Item Price".to_string(),
+                "Enter new store price in dollars:".to_string(),
+                true,
+                "Update",
+            ),
             ModalKind::None => return,
         };
 
         let pad = sc(16.0, s);
         cv.text(&fonts.heading, x + pad, y + sc(14.0, s), &title, TEXT_PRI);
-        draw_text_clipped(cv, &fonts.small, x + pad, y + sc(42.0, s), mw - pad * 2, &desc, TEXT_SEC);
+        draw_text_clipped(
+            cv,
+            &fonts.small,
+            x + pad,
+            y + sc(42.0, s),
+            mw - pad * 2,
+            &desc,
+            TEXT_SEC,
+        );
 
         if has_input {
             let iy = y + sc(70.0, s);
             let ih = sc(32.0, s);
             fill_rect(cv, x + pad, iy, mw - pad * 2, ih, BG_SURFACE);
             stroke_rect(cv, x + pad, iy, mw - pad * 2, ih, BORDER_RED);
-            let disp = if matches!(self.modal, ModalKind::AdminPinEntry | ModalKind::AdminSetPin) {
+            let disp = if matches!(
+                self.modal,
+                ModalKind::AdminPinEntry | ModalKind::AdminSetPin
+            ) {
                 "*".repeat(self.text_buf.len())
             } else {
                 self.text_buf.clone()
             };
-            cv.text(&fonts.body, x + pad + sc(8.0, s), iy + sc(7.0, s), &format!("{disp}_"), TEXT_PRI);
+            cv.text(
+                &fonts.body,
+                x + pad + sc(8.0, s),
+                iy + sc(7.0, s),
+                &format!("{disp}_"),
+                TEXT_PRI,
+            );
         }
 
         let bw = sc(110.0, s);
@@ -923,7 +1303,31 @@ impl BodySorStudio {
         let by = y + mh - pad - bh;
         let cx = x + mw - pad - bw;
         let cancel_x = cx - bw - sc(8.0, s);
-        draw_button(cv, &mut self.hits, &fonts.small, cancel_x, by, bw, bh, "Cancel", false, mx >= cancel_x && mx < cancel_x + bw && my >= by && my < by + bh, HitAction::CloseModal);
-        draw_button(cv, &mut self.hits, &fonts.small, cx, by, bw, bh, confirm_lbl, true, mx >= cx && mx < cx + bw && my >= by && my < by + bh, HitAction::ConfirmModal);
+        draw_button(
+            cv,
+            &mut self.hits,
+            &fonts.small,
+            cancel_x,
+            by,
+            bw,
+            bh,
+            "Cancel",
+            false,
+            mx >= cancel_x && mx < cancel_x + bw && my >= by && my < by + bh,
+            HitAction::CloseModal,
+        );
+        draw_button(
+            cv,
+            &mut self.hits,
+            &fonts.small,
+            cx,
+            by,
+            bw,
+            bh,
+            confirm_lbl,
+            true,
+            mx >= cx && mx < cx + bw && my >= by && my < by + bh,
+            HitAction::ConfirmModal,
+        );
     }
 }
