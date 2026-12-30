@@ -104,6 +104,57 @@ impl BodySorStudio {
         }
     }
 
+    /// Applies an immediate manual preview when the user explicitly clicks a row
+    /// while "Preview while browsing" is turned off.
+    pub fn preview_item_manual(&mut self, item_id: u32) {
+        let lbl = self.catalog.get(item_id).map_or("Item", |i| i.name.as_str()).to_string();
+        let target = PreviewTarget { items: vec![item_id], label: lbl };
+        let act = self.preview.apply_manual(target);
+        self.apply_preview_action(act);
+    }
+
+    /// Steps a slider by a signed unit delta (-1.0 or +1.0) for keyboard/controller Left/Right.
+    pub fn step_slider_by_delta(&mut self, target: DragTarget, dir: f32) {
+        self.sliders_dirty = true;
+        match target {
+            DragTarget::Body(idx) => {
+                let lo = self.state.admin.slider_limits.body_min_pct;
+                let hi = self.state.admin.slider_limits.body_max_pct;
+                let pct = (self.body_sliders_pct[idx] + dir * 5.0).clamp(lo, hi).round();
+                self.body_sliders_pct[idx] = pct;
+                #[cfg(windows)]
+                bodysor_bridge::enqueue(BridgeCmd::SetBodySlider {
+                    control_idx: idx,
+                    value: (pct / 100.0).clamp(-0.5, 1.5),
+                });
+            }
+            DragTarget::Height => {
+                let hi = self.state.admin.slider_limits.height_max_pct;
+                let pct = (self.height_pct + dir * 1.0).clamp(100.0, hi).round();
+                self.height_pct = pct;
+                #[cfg(windows)]
+                bodysor_bridge::enqueue(BridgeCmd::SetHeight { pct });
+            }
+            DragTarget::Fit(idx) => {
+                let c = &FIT_CONTROLS[idx];
+                let step = (c.max_cm - c.min_cm) / 20.0;
+                let cm = ((self.fit_sliders_cm[idx] + dir * step).clamp(c.min_cm, c.max_cm) * 10.0).round() / 10.0;
+                self.fit_sliders_cm[idx] = cm;
+                #[cfg(windows)]
+                bodysor_bridge::enqueue(BridgeCmd::SetFitSlider { idx, cm });
+            }
+            DragTarget::Face(idx) => {
+                let lo = self.state.admin.slider_limits.face_min_pct;
+                let hi = self.state.admin.slider_limits.face_max_pct;
+                let pct = (self.face_sliders_pct[idx] + dir * 5.0).clamp(lo, hi).round();
+                self.face_sliders_pct[idx] = pct;
+                #[cfg(windows)]
+                bodysor_bridge::enqueue(BridgeCmd::SetFaceSlider { idx, pct });
+            }
+        }
+        self.version = self.version.wrapping_add(1);
+    }
+
     pub fn trigger_focus_preview(&mut self, item_id: u32) {
         let lbl = self.catalog.get(item_id).map_or("Item", |i| i.name.as_str()).to_string();
         let act = self.preview.on_focus(
@@ -218,7 +269,12 @@ impl BodySorStudio {
                     self.tab = t;
                     self.category_idx = 0;
                     self.item_cursor = 0;
-                    self.item_scroll = 0;
+                    self.item_scroll.offset = 0;
+                    self.outfit_scroll.offset = 0;
+                    self.slider_scroll.offset = 0;
+                    self.saved_scroll.offset = 0;
+                    self.admin_scroll.offset = 0;
+                    self.focused_hit = None;
                     if t == MainTab::FaceDetails || t == MainTab::Makeup || t == MainTab::Hairstyles {
                         self.cam_preset = bodysor_core::ui::CameraPreset::FaceCloseUp;
                         self.push_camera();
@@ -238,18 +294,23 @@ impl BodySorStudio {
             HitAction::SelectCategory(ci) => {
                 self.category_idx = ci;
                 self.item_cursor = 0;
-                self.item_scroll = 0;
+                self.item_scroll.offset = 0;
             }
             HitAction::SelectItemRow(idx) => {
-                let items = self.filtered_items();
+                let items = self.filtered_items_cached();
                 if let Some(&id) = items.get(idx) {
-                    let was_same = self.item_cursor == idx && self.preview.is_previewing_item(id);
+                    let already_previewing = self.preview.is_previewing_item(id);
+                    let was_selected = self.item_cursor == idx;
                     self.item_cursor = idx;
-                    if was_same {
-                        // Second click while previewing confirms wearing/buying!
+                    if already_previewing || (was_selected && !self.state.settings.preview_while_browsing) {
+                        // One click wears/buys when already previewing (including hover preview),
+                        // or second click on a selected row when preview-while-browsing is off.
                         self.execute_hit(HitAction::PrimaryItemAction(id));
-                    } else {
+                    } else if self.state.settings.preview_while_browsing {
                         self.trigger_focus_preview(id);
+                    } else {
+                        // Preview-while-browsing is off: first click selects & manually previews the item.
+                        self.preview_item_manual(id);
                     }
                 }
             }
@@ -274,28 +335,28 @@ impl BodySorStudio {
             HitAction::CycleFilter => {
                 self.filter = self.filter.next();
                 self.item_cursor = 0;
-                self.item_scroll = 0;
+                self.item_scroll.offset = 0;
             }
             HitAction::CycleSort => {
                 self.sort = self.sort.next();
                 self.item_cursor = 0;
-                self.item_scroll = 0;
+                self.item_scroll.offset = 0;
             }
             HitAction::FocusSearch => { self.search_focused = true; }
             HitAction::ClearSearch => {
                 self.search_query.clear();
                 self.item_cursor = 0;
-                self.item_scroll = 0;
+                self.item_scroll.offset = 0;
             }
-            HitAction::SelectSliderSubTab(st) => { self.slider_subtab = st; }
-            HitAction::SelectBodyGroup(gi) => { self.body_group = gi; }
+            HitAction::SelectSliderSubTab(st) => { self.slider_subtab = st; self.slider_scroll.offset = 0; self.focused_hit = None; }
+            HitAction::SelectBodyGroup(gi) => { self.body_group = gi; self.slider_scroll.offset = 0; }
             HitAction::SelectFaceSubTab(st) => {
                 self.face_subtab = st;
                 self.category_idx = 0;
                 self.item_cursor = 0;
-                self.item_scroll = 0;
+                self.item_scroll.offset = 0;
             }
-            HitAction::SelectFaceSection(si) => { self.face_section = si; }
+            HitAction::SelectFaceSection(si) => { self.face_section = si; self.slider_scroll.offset = 0; }
             HitAction::DragSlider { target, x0, x1 } => {
                 self.dragging_slider = Some((target, x0, x1));
                 self.update_slider_drag(self.last_mouse.0);
@@ -383,7 +444,7 @@ impl BodySorStudio {
                     self.toast(format!("Applied preset: {}", preset.name), false);
                 }
             }
-            HitAction::SelectOutfitsSubTab(st) => { self.outfits_subtab = st; }
+            HitAction::SelectOutfitsSubTab(st) => { self.outfits_subtab = st; self.outfit_scroll.offset = 0; self.focused_hit = None; }
             HitAction::SelectOutfitRow(idx) => {
                 self.outfit_cursor = idx;
                 let g = self.state.active_character.gender();
@@ -489,7 +550,7 @@ impl BodySorStudio {
                 self.state.active_character = who;
                 self.category_idx = 0;
                 self.item_cursor = 0;
-                self.item_scroll = 0;
+                self.item_scroll.offset = 0;
                 self.auto_load_active_character();
                 self.persist();
             }
@@ -513,7 +574,7 @@ impl BodySorStudio {
                 }
             }
             HitAction::SaveDebugReport => { self.save_debug_report(); }
-            HitAction::SelectAdminSubTab(st) => { self.admin_subtab = st; }
+            HitAction::SelectAdminSubTab(st) => { self.admin_subtab = st; self.admin_scroll.offset = 0; self.focused_hit = None; }
             HitAction::ToggleAdminLock => {
                 let ts = now_unix();
                 if self.state.admin.unlocked {
@@ -608,7 +669,7 @@ impl BodySorStudio {
         if self.game_connected && self.metaped_ready {
             let cmd_id = bodysor_bridge::next_cmd_id();
             let replace_hashes = self.replace_hashes_for_item(item_id);
-            self.pending_commits.push(PendingCommit::Item { cmd_id, item_id, buy });
+            self.pending_commits.push(PendingCommit::Item { cmd_id, item_id, buy, created_at: Instant::now() });
             bodysor_bridge::enqueue(BridgeCmd::EquipItem { id: cmd_id, item_hash: item_id, replace_hashes });
             return;
         }
@@ -632,7 +693,7 @@ impl BodySorStudio {
         #[cfg(windows)]
         if self.game_connected && self.metaped_ready {
             let cmd_id = bodysor_bridge::next_cmd_id();
-            self.pending_commits.push(PendingCommit::Outfit { cmd_id, outfit_id, items: o.items.clone(), buy });
+            self.pending_commits.push(PendingCommit::Outfit { cmd_id, outfit_id, items: o.items.clone(), buy, created_at: Instant::now() });
             bodysor_bridge::enqueue(BridgeCmd::EquipOutfit { id: cmd_id, items: o.items });
             return;
         }

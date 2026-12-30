@@ -903,12 +903,12 @@ pub fn run() {
         // "Remove trainer injection": the menu's own switch is already
         // off; every thread of ours stops, the title's call and the
         // input detours are restored, the windows go, the DLL unloads.
-        log("uninject asked: shutting the trainer down");
+        log("uninject asked: shutting bodySOR down");
+        cptn_trainer_menu::bodysor_shutdown();
         let clean = cptn_trainer_menu::shutdown();
         log("uninject: trainer threads stopped, title call handled");
         recorder::stop();
         log("uninject: recorder stopped, any recording saved");
-        cptn_trainer_menu::bodysor_shutdown();
         let slots_clean = hooks::uninstall();
         log("uninject: input hooks restored");
         // The input detours' quiescence, like the game hooks' inside

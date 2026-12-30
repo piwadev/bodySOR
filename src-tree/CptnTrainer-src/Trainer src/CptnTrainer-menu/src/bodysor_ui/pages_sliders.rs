@@ -11,6 +11,17 @@ use crate::paint::Canvas;
 use super::theme::*;
 use super::BodySorStudio;
 
+fn draw_scrollbar(cv: &mut Canvas, x: i32, y: i32, w: i32, h: i32, total: usize, visible: usize, offset: usize, s: f32) {
+    if total <= visible || visible == 0 {
+        return;
+    }
+    let sb_x = x + w - sc(5.0, s);
+    let thumb_h = ((h * visible as i32) / total as i32).max(sc(20.0, s));
+    let max_scroll = total.saturating_sub(visible).max(1);
+    let thumb_y = y + ((h - thumb_h) * offset.min(max_scroll) as i32) / max_scroll as i32;
+    fill_rect(cv, sb_x, thumb_y, sc(3.0, s), thumb_h, RED_DIM);
+}
+
 impl BodySorStudio {
     fn draw_slider_row(
         &mut self,
@@ -212,10 +223,12 @@ impl BodySorStudio {
                 cv.text(&fonts.small, x + sc(12.0, s), ry, "CLOTHES FIT & AXIAL REACH (cm)", TEXT_MUTED);
                 ry += sc(20.0, s);
 
-                for (idx, ctrl) in FIT_CONTROLS.iter().enumerate() {
-                    if ry + row_h > cy + list_h {
-                        break;
-                    }
+                let rem_h = (cy + list_h - ry).max(row_h);
+                let visible = (rem_h / row_h).max(1) as usize;
+                self.last_list_total = FIT_CONTROLS.len();
+                self.last_list_visible = visible;
+                let scroll = self.slider_scroll.clamp(FIT_CONTROLS.len(), visible);
+                for (idx, ctrl) in FIT_CONTROLS.iter().enumerate().skip(scroll).take(visible) {
                     let val = self.fit_sliders_cm[idx];
                     self.draw_slider_row(
                         cv, x, ry, w, row_h, ctrl.label,
@@ -224,6 +237,7 @@ impl BodySorStudio {
                     );
                     ry += row_h;
                 }
+                draw_scrollbar(cv, x, cy, w, list_h, FIT_CONTROLS.len(), visible, scroll, s);
             }
             SliderSubTab::Presets => {
                 let list_h = (y + h - cy).max(sc(80.0, s));
@@ -231,11 +245,12 @@ impl BodySorStudio {
                 stroke_rect(cv, x, cy, w, list_h, BORDER);
 
                 let row_h = sc(58.0, s);
+                let visible = ((list_h - sc(8.0, s)) / row_h).max(1) as usize;
+                self.last_list_total = BODY_PRESETS.len();
+                self.last_list_visible = visible;
+                let scroll = self.slider_scroll.clamp(BODY_PRESETS.len(), visible);
                 let mut ry = cy + sc(4.0, s);
-                for (pi, preset) in BODY_PRESETS.iter().enumerate() {
-                    if ry + row_h > cy + list_h {
-                        break;
-                    }
+                for (pi, preset) in BODY_PRESETS.iter().enumerate().skip(scroll).take(visible) {
                     let hov = mx >= x && mx < x + w && my >= ry && my < ry + row_h;
                     fill_rect(cv, x + 1, ry + 1, w - 2, row_h - 2, if hov { BG_HOVER } else { BG_SURFACE });
                     cv.text(&fonts.heading, x + sc(14.0, s), ry + sc(9.0, s), preset.name, TEXT_PRI);
@@ -251,6 +266,7 @@ impl BodySorStudio {
                     );
                     ry += row_h;
                 }
+                draw_scrollbar(cv, x, cy, w, list_h, BODY_PRESETS.len(), visible, scroll, s);
             }
         }
     }
@@ -317,18 +333,22 @@ impl BodySorStudio {
             let lo = self.state.admin.slider_limits.face_min_pct;
             let hi = self.state.admin.slider_limits.face_max_pct;
             let row_h = sc(40.0, s);
+            let sec_ctrls: Vec<(usize, _)> = FACE_CONTROLS
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.section == active_sec)
+                .collect();
+            let visible = ((list_h - sc(8.0, s)) / row_h).max(1) as usize;
+            self.last_list_total = sec_ctrls.len();
+            self.last_list_visible = visible;
+            let scroll = self.slider_scroll.clamp(sec_ctrls.len(), visible);
             let mut ry = list_y + sc(4.0, s);
-            for (idx, ctrl) in FACE_CONTROLS.iter().enumerate() {
-                if ctrl.section != active_sec {
-                    continue;
-                }
-                if ry + row_h > list_y + list_h {
-                    break;
-                }
+            for &(idx, ctrl) in sec_ctrls.iter().skip(scroll).take(visible) {
                 let val = self.face_sliders_pct[idx];
                 self.draw_slider_row(cv, x, ry, w, row_h, ctrl.label, val, lo, hi, "%", DragTarget::Face(idx), fonts);
                 ry += row_h;
             }
+            draw_scrollbar(cv, x, list_y, w, list_h, sec_ctrls.len(), visible, scroll, s);
         } else {
             // Facial Hair or Tattoos: use the live catalog page right below the subtabs
             let sub_y = y + top_h + sc(8.0, s);

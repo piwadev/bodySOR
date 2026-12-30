@@ -149,7 +149,7 @@ const PLACES: &[Place] = &[
         what: "the update step that reads the cheat buttons",
         // sub rsp, 28h; call +7 (the function right after); mov al, 1; add rsp, 28h; ret;
         // push rsi; push rdi; push rbx; sub rsp, 30h; mov esi, [...
-        pattern: "48 83 EC 28 E8 07 00 00 00 B0 01 48 83 C4 28 C3 56 57 53 48 83 EC 30 8B 35",
+        pattern: "48 83 EC 28 E8 ?? ?? ?? ?? B0 01 48 83 C4 28 C3 56 57 53 48 83 EC 30 8B 35",
         takes: &[
             (Site::HookCall, Take::At(4)),
             (Site::CheatsUpdate, Take::At(16)),
@@ -399,9 +399,51 @@ struct Installed {
     call: usize,
     /// The distance bytes `install` wrote over the call's rel32.
     distance: [u8; 4],
+    /// The previous rel32 displacement before we hooked (original +7 or earlier SOR DLL).
+    prev_disp: [u8; 4],
 }
 
 static INSTALLED: std::sync::Mutex<Option<Installed>> = std::sync::Mutex::new(None);
+
+static PREV_TARGET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Returns the chained previous target of Site::HookCall (either the game's
+/// CheatsUpdate or an earlier coexisting SOR DLL's frame-hook stub).
+pub fn prev_target() -> usize {
+    PREV_TARGET.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(windows)]
+struct FrameHookMutex(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl FrameHookMutex {
+    fn acquire() -> Option<Self> {
+        use windows_sys::Win32::System::Threading::{
+            CreateMutexW, GetCurrentProcessId, WaitForSingleObject,
+        };
+        let pid = unsafe { GetCurrentProcessId() };
+        let name: Vec<u16> = format!("Local\\SOR-frame-hook-{pid}\0").encode_utf16().collect();
+        let h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if h.is_null() {
+            return None;
+        }
+        unsafe { WaitForSingleObject(h, 5000) };
+        Some(Self(h))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for FrameHookMutex {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::ReleaseMutex;
+        unsafe {
+            ReleaseMutex(self.0);
+            CloseHandle(self.0);
+        }
+    }
+}
 
 /// Memory for code within reach of a `jmp rel32`/`call rel32` at `at`.
 fn near(at: usize) -> Option<usize> {
@@ -475,8 +517,7 @@ pub unsafe fn patch(base: usize, rva: usize, expect: &[u8], new: &[u8]) -> bool 
 /// process.
 #[cfg(windows)]
 pub unsafe fn install(base: usize, info: &Image, hook: usize) -> (Sites, Result<(), String>) {
-    // SAFETY: forwarded from this function's contract; the slices end with
-    // the call, before anything is written.
+    let _cross_dll_lock = FrameHookMutex::acquire();
     let sites = unsafe { find(base, info) };
     let (Some(call), Some(_), Some(_)) = (
         sites.get(Site::HookCall),
@@ -500,51 +541,46 @@ pub unsafe fn install(base: usize, info: &Image, hook: usize) -> (Sites, Result<
             Err("the hook's code is out of reach of the call".into()),
         );
     };
-    // SAFETY: `stub` is fresh writable memory of ours, 64 KiB of it.
+
+    let mut prev_disp = [0u8; 4];
+    unsafe {
+        std::ptr::copy_nonoverlapping((base + call + 1) as *const u8, prev_disp.as_mut_ptr(), 4);
+    }
+    let cur_rel = i32::from_le_bytes(prev_disp) as isize;
+    let prev_addr = (base + call + 5).wrapping_add(cur_rel as usize);
+    PREV_TARGET.store(prev_addr, std::sync::atomic::Ordering::Release);
+
     unsafe { std::ptr::copy_nonoverlapping(far_jump(hook).as_ptr(), stub as *mut u8, 14) };
-    // The call's displacement is four bytes; every other thread is held
-    // still for the write so none reads it half changed.
     let _held = crate::game::hold_threads();
-    let done = unsafe {
-        // The pattern's own bytes: the function right after (`call +7`).
-        patch(base, call + 1, &[0x07, 0, 0, 0], &distance)
-    };
+    let done = unsafe { patch(base, call + 1, &prev_disp, &distance) };
     if done {
-        *INSTALLED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Installed { base, call, distance });
+        *INSTALLED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Installed {
+            base,
+            call,
+            distance,
+            prev_disp,
+        });
         (sites, Ok(()))
     } else {
         (sites, Err("the call could not be rewritten".into()))
     }
 }
 
-/// Puts the title's call back the way it was — the original distance
-/// (`call + 5 + 7`, the function right after) over the bytes `install`
-/// wrote — with every other thread held for the write, as the install
-/// did. Answers whether the title is clean: `true` when nothing was
-/// hooked or the call was put back; `false` when the rewrite failed —
-/// the stub then still jumps into this module and it must not unload.
-///
-/// The stub's memory is deliberately never freed — same discipline as
-/// the trampoline and closure pages: 64 KiB of committed memory is a
-/// negligible leak next to the certainty that no preempted thread can
-/// ever resume into memory that was handed back. No delay can prove a
-/// thread is not inside the stub; not freeing it can.
-///
-/// # Safety
-/// `base` is the mapped image `install` worked on.
+/// Restores the title's call to the previous displacement (either original +7
+/// or an earlier SOR DLL's stub) if we are still at the top of the chain.
 #[cfg(windows)]
 pub unsafe fn uninstall() -> bool {
+    let _cross_dll_lock = FrameHookMutex::acquire();
     let Some(installed) = INSTALLED.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         return true;
     };
     let _held = crate::game::hold_threads();
-    // SAFETY: as `patch`; the rel32 field takes the original bytes back.
     unsafe {
         patch(
             installed.base,
             installed.call + 1,
             &installed.distance,
-            &[0x07, 0, 0, 0],
+            &installed.prev_disp,
         )
     }
 }

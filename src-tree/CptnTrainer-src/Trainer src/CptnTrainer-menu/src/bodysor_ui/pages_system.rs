@@ -7,6 +7,17 @@ use crate::paint::Canvas;
 use super::theme::*;
 use super::BodySorStudio;
 
+fn draw_scrollbar(cv: &mut Canvas, x: i32, y: i32, w: i32, h: i32, total: usize, visible: usize, offset: usize, s: f32) {
+    if total <= visible || visible == 0 {
+        return;
+    }
+    let sb_x = x + w - sc(5.0, s);
+    let thumb_h = ((h * visible as i32) / total as i32).max(sc(20.0, s));
+    let max_scroll = total.saturating_sub(visible).max(1);
+    let thumb_y = y + ((h - thumb_h) * offset.min(max_scroll) as i32) / max_scroll as i32;
+    fill_rect(cv, sb_x, thumb_y, sc(3.0, s), thumb_h, RED_DIM);
+}
+
 impl BodySorStudio {
     pub fn paint_saved_characters(&mut self, cv: &mut Canvas, x: i32, y: i32, w: i32, h: i32, fonts: &StudioFonts) {
         let s = fonts.scale;
@@ -40,8 +51,11 @@ impl BodySorStudio {
 
         let row_h = sc(62.0, s);
         let visible = (list_h / row_h).max(1) as usize;
-        for (i, snap) in snaps.iter().take(visible).enumerate() {
-            let ry = list_y + (i as i32) * row_h;
+        self.last_list_total = snaps.len();
+        self.last_list_visible = visible;
+        let scroll = self.saved_scroll.clamp(snaps.len(), visible);
+        for (slot, snap) in snaps.iter().skip(scroll).take(visible).enumerate() {
+            let ry = list_y + (slot as i32) * row_h;
             let hov = mx >= x && mx < x + w && my >= ry && my < ry + row_h;
             fill_rect(cv, x + 1, ry + 1, w - 2, row_h - 2, if hov { BG_HOVER } else { BG_SURFACE });
 
@@ -220,7 +234,11 @@ impl BodySorStudio {
                 let row_h = sc(46.0, s);
                 let visible = (body_h / row_h).max(1) as usize;
                 let g = self.state.active_character.gender();
-                let items: Vec<_> = self.catalog.items.iter().filter(|i| i.gender.matches(g)).take(visible).cloned().collect();
+                let all_items: Vec<_> = self.catalog.items.iter().filter(|i| i.gender.matches(g)).collect();
+                self.last_list_total = all_items.len();
+                self.last_list_visible = visible;
+                let scroll = self.admin_scroll.clamp(all_items.len(), visible);
+                let items: Vec<_> = all_items.into_iter().skip(scroll).take(visible).cloned().collect();
                 for (i, it) in items.iter().enumerate() {
                     let ry = body_y + (i as i32) * row_h;
                     let bh = sc(26.0, s);
@@ -237,6 +255,7 @@ impl BodySorStudio {
                     draw_text_clipped(cv, &fonts.body, x + pad, ry + sc(6.0, s), max_tw, &it.display_name(), TEXT_PRI);
                     draw_text_clipped(cv, &fonts.small, x + pad, ry + sc(26.0, s), max_tw, &format!("Price: ${}", it.base_price), TEXT_MUTED);
                 }
+                draw_scrollbar(cv, x, body_y, w, body_h, self.last_list_total, visible, scroll, s);
             }
             AdminSubTab::Player => {
                 let mut ry = body_y + sc(10.0, s);
@@ -251,9 +270,13 @@ impl BodySorStudio {
                 ry += sc(20.0, s);
                 let row_h = sc(38.0, s);
                 let g = self.state.active_character.gender();
-                let outfits: Vec<_> = self.catalog.premade_outfits.iter().filter(|o| o.gender.matches(g)).take(6).cloned().collect();
-                for o in outfits {
-                    if ry + row_h > body_y + body_h { break; }
+                let all_outfits: Vec<_> = self.catalog.premade_outfits.iter().filter(|o| o.gender.matches(g)).cloned().collect();
+                let rem_h = (body_y + body_h - ry).max(row_h);
+                let visible = (rem_h / row_h).max(1) as usize;
+                self.last_list_total = all_outfits.len();
+                self.last_list_visible = visible;
+                let scroll = self.admin_scroll.clamp(all_outfits.len(), visible);
+                for o in all_outfits.iter().skip(scroll).take(visible).cloned() {
                     let owned = self.state.owned_outfits.contains(&o.id);
                     draw_text_clipped(cv, &fonts.body, x + pad, ry + sc(8.0, s), w - sc(130.0, s), &o.name, TEXT_PRI);
                     let gw = sc(88.0, s);
@@ -261,6 +284,7 @@ impl BodySorStudio {
                     draw_button(cv, &mut self.hits, &fonts.small, gx, ry + sc(4.0, s), gw, bh, if owned { "Owned" } else { "Grant" }, !owned, mx >= gx && mx < gx + gw && my >= ry && my < ry + row_h, HitAction::AdminGrantOutfit(o.id));
                     ry += row_h;
                 }
+                draw_scrollbar(cv, x, body_y, w, body_h, self.last_list_total, visible, scroll, s);
             }
             AdminSubTab::Limits => {
                 let lim = self.state.admin.slider_limits.clone();
@@ -294,12 +318,16 @@ impl BodySorStudio {
                 } else {
                     let row_h = sc(26.0, s);
                     let visible = ((body_h - sc(16.0, s)) / row_h).max(1) as usize;
+                    self.last_list_total = logs.len();
+                    self.last_list_visible = visible;
+                    let scroll = self.admin_scroll.clamp(logs.len(), visible);
                     let mut ry = body_y + sc(8.0, s);
-                    for entry in logs.iter().rev().take(visible) {
+                    for entry in logs.iter().rev().skip(scroll).take(visible) {
                         let line = format!("#{} [{}] {} - {}", entry.seq, entry.action, entry.target, entry.detail);
                         draw_text_clipped(cv, &fonts.small, x + pad, ry + sc(4.0, s), w - pad * 2, &line, TEXT_SEC);
                         ry += row_h;
                     }
+                    draw_scrollbar(cv, x, body_y, w, body_h, logs.len(), visible, scroll, s);
                 }
             }
         }

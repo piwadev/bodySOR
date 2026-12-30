@@ -18,6 +18,7 @@
 //!   sliders, and 8 Clothes Fit bone sliders live on the script thread.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,14 @@ use super::pose_morphs::{self, MorphTargets};
 const STREAM_TIMEOUT: Duration = Duration::from_millis(2800);
 /// Maximum entries kept in the diagnostic ring buffer for Ctrl+Shift+F9 reports.
 const DIAG_CAP: usize = 300;
+/// Hard cap on pending bridge commands so the queue can never grow unbounded.
+const MAX_QUEUE: usize = 64;
+/// Set true once script_tick has actually run at least once.
+static BRIDGE_ALIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn is_alive() -> bool {
+    BRIDGE_ALIVE.load(Ordering::Relaxed)
+}
 
 /// Female and Male base body item hashes from Kerosene `research/wardrobe/NOTES.md`.
 pub const BODY_ITEM_FEMALE: u32 = 0xF318_83A7;
@@ -161,6 +170,7 @@ pub struct LiveGameSnapshot {
     pub bodyshape_ready: bool,
     pub pose_morphs_ready: bool,
     pub active_character: CharacterId,
+    pub character_known: bool,
     pub worn_hashes: Vec<u32>,
     pub preview_active: bool,
     pub outfit_stripped: bool,
@@ -176,6 +186,7 @@ impl Default for LiveGameSnapshot {
             bodyshape_ready: false,
             pose_morphs_ready: false,
             active_character: CharacterId::Jason,
+            character_known: false,
             worn_hashes: Vec::new(),
             preview_active: false,
             outfit_stripped: false,
@@ -226,6 +237,7 @@ static BRIDGE: Mutex<BridgeState> = Mutex::new(BridgeState {
         bodyshape_ready: false,
         pose_morphs_ready: false,
         active_character: CharacterId::Jason,
+        character_known: false,
         worn_hashes: Vec::new(),
         preview_active: false,
         outfit_stripped: false,
@@ -266,8 +278,34 @@ pub fn next_cmd_id() -> u64 {
 
 pub fn enqueue(cmd: BridgeCmd) {
     let mut b = BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
-    if matches!(cmd, BridgeCmd::SetCamera { .. }) {
-        b.queue.retain(|c| !matches!(c, BridgeCmd::SetCamera { .. }));
+    match &cmd {
+        BridgeCmd::SyncFromGame => {
+            if b.queue.iter().any(|c| matches!(c, BridgeCmd::SyncFromGame)) {
+                return;
+            }
+        }
+        BridgeCmd::SetCamera { .. } => {
+            b.queue.retain(|c| !matches!(c, BridgeCmd::SetCamera { .. }));
+        }
+        BridgeCmd::SetBodySlider { control_idx, .. } => {
+            let idx = *control_idx;
+            b.queue.retain(|c| !matches!(c, BridgeCmd::SetBodySlider { control_idx: i, .. } if *i == idx));
+        }
+        BridgeCmd::SetHeight { .. } => {
+            b.queue.retain(|c| !matches!(c, BridgeCmd::SetHeight { .. }));
+        }
+        BridgeCmd::SetFaceSlider { idx, .. } => {
+            let target = *idx;
+            b.queue.retain(|c| !matches!(c, BridgeCmd::SetFaceSlider { idx: i, .. } if *i == target));
+        }
+        BridgeCmd::SetFitSlider { idx, .. } => {
+            let target = *idx;
+            b.queue.retain(|c| !matches!(c, BridgeCmd::SetFitSlider { idx: i, .. } if *i == target));
+        }
+        _ => {}
+    }
+    while b.queue.len() >= MAX_QUEUE {
+        b.queue.pop_front();
     }
     b.queue.push_back(cmd);
 }
@@ -301,11 +339,13 @@ pub unsafe fn script_tick<F, S>(
     let metaped_ready = mp.is_some();
     let pose_helpers = pose_morphs::pose_helpers_ok(base);
 
+    BRIDGE_ALIVE.store(true, Ordering::Relaxed);
     let mut b = BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
     b.snapshot.game_connected = ped_ref[0] != 0;
     b.snapshot.metaped_ready = metaped_ready;
     b.snapshot.bodyshape_ready = bodyshape_ok;
     b.snapshot.pose_morphs_ready = pose_helpers;
+    b.snapshot.character_known = who == 0 || who == 1;
     b.snapshot.active_character = match who {
         0 => CharacterId::Jason,
         1 => CharacterId::Lucia,

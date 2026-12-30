@@ -12,6 +12,7 @@ pub mod render;
 pub mod sliders;
 pub mod state;
 pub mod storage;
+pub mod nav;
 pub mod ui;
 
 #[cfg(test)]

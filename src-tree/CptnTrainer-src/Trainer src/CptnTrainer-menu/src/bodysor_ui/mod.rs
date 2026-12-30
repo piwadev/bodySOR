@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use bodysor_core::catalog::Catalog;
 use bodysor_core::economy::outfit_effective_price;
+use bodysor_core::nav::{FocusRect, ListScroll, NavDir, move_focus};
 use bodysor_core::preview::PreviewController;
 use bodysor_core::state::{BodySorState, CharacterId};
 use bodysor_core::storage::{load_state, try_auto_migrate_visesor};
@@ -24,10 +25,27 @@ use crate::game::bodysor_bridge::{self, BridgeCmd};
 pub use theme::{AdminSubTab, DragTarget, FaceSubTab, HitAction, HitBox, ModalKind, OutfitsSubTab, SliderSubTab, StudioFonts};
 use theme::*;
 
+pub type FilterCacheKey = (
+    MainTab,
+    usize,
+    String,
+    StoreFilter,
+    SortMode,
+    CharacterId,
+    usize,
+    usize,
+);
+
+/// Maximum time to wait for a script-thread equip/purchase command before timing out.
+const PENDING_COMMIT_TIMEOUT: Duration = Duration::from_secs(6);
+/// Key-repeat initial delay & repeat interval for held navigation and Backspace.
+const REPEAT_INITIAL_MS: u64 = 380;
+const REPEAT_STEP_MS: u64 = 55;
+
 #[derive(Clone, Debug)]
 pub enum PendingCommit {
-    Item { cmd_id: u64, item_id: u32, buy: bool },
-    Outfit { cmd_id: u64, outfit_id: String, items: Vec<u32>, buy: bool },
+    Item { cmd_id: u64, item_id: u32, buy: bool, created_at: Instant },
+    Outfit { cmd_id: u64, outfit_id: String, items: Vec<u32>, buy: bool, created_at: Instant },
 }
 
 pub struct BodySorStudio {
@@ -38,7 +56,14 @@ pub struct BodySorStudio {
     pub tab: MainTab,
     pub category_idx: usize,
     pub item_cursor: usize,
-    pub item_scroll: usize,
+    pub item_scroll: ListScroll,
+    pub outfit_scroll: ListScroll,
+    pub slider_scroll: ListScroll,
+    pub saved_scroll: ListScroll,
+    pub admin_scroll: ListScroll,
+    pub last_list_total: usize,
+    pub last_list_visible: usize,
+    pub filtered_cache: Option<(FilterCacheKey, Vec<u32>)>,
     pub search_query: String,
     pub search_focused: bool,
     pub filter: StoreFilter,
@@ -63,7 +88,7 @@ pub struct BodySorStudio {
     pub cam_preset: CameraPreset,
     pub cam_yaw: f32,
     pub cam_zoom: f32,
-    // Preview & Modals
+    // Preview, Focus & Modals
     pub preview: PreviewController,
     pub modal: ModalKind,
     pub text_buf: String,
@@ -71,6 +96,8 @@ pub struct BodySorStudio {
     pub toast: Option<(String, bool, Instant)>,
     pub pending_commits: Vec<PendingCommit>,
     pub hits: Vec<HitBox>,
+    pub hovered_hit: Option<usize>,
+    pub focused_hit: Option<usize>,
     pub version: u64,
     pub last_scale: f32,
     // Live game state
@@ -80,13 +107,15 @@ pub struct BodySorStudio {
     pub pose_morphs_ready: bool,
     pub live_worn_count: usize,
     pub last_game_character: Option<CharacterId>,
+    pub pending_char_switch: Option<(CharacterId, u8)>,
     pub auto_loaded_once: bool,
     // Input tracking
     pub last_mouse: (i32, i32),
     pub mouse_was_down: bool,
     pub open_key_was_down: bool,
     pub report_key_was_down: bool,
-    pub last_nav_repeat: Instant,
+    pub repeat_vk: Option<u8>,
+    pub repeat_next_at: Instant,
     pub last_sync: Instant,
     pub elapsed_ms: u64,
     pub last_tick: Instant,
@@ -121,7 +150,14 @@ impl BodySorStudio {
             tab: MainTab::Overview,
             category_idx: 0,
             item_cursor: 0,
-            item_scroll: 0,
+            item_scroll: ListScroll::default(),
+            outfit_scroll: ListScroll::default(),
+            slider_scroll: ListScroll::default(),
+            saved_scroll: ListScroll::default(),
+            admin_scroll: ListScroll::default(),
+            last_list_total: 0,
+            last_list_visible: 1,
+            filtered_cache: None,
             search_query: String::new(),
             search_focused: false,
             filter: StoreFilter::All,
@@ -150,6 +186,8 @@ impl BodySorStudio {
             toast: None,
             pending_commits: Vec::new(),
             hits: Vec::new(),
+            hovered_hit: None,
+            focused_hit: None,
             version: 1,
             last_scale: 1.0,
             game_connected: false,
@@ -158,12 +196,14 @@ impl BodySorStudio {
             pose_morphs_ready: false,
             live_worn_count: 0,
             last_game_character: None,
+            pending_char_switch: None,
             auto_loaded_once: false,
             last_mouse: (0, 0),
             mouse_was_down: false,
             open_key_was_down: false,
             report_key_was_down: false,
-            last_nav_repeat: now,
+            repeat_vk: None,
+            repeat_next_at: now,
             last_sync: now,
             elapsed_ms: 0,
             last_tick: now,
@@ -190,6 +230,18 @@ impl BodySorStudio {
             }
         }
 
+        // Expire stale pending commits so UI never hangs if a bridge command was dropped.
+        let before = self.pending_commits.len();
+        self.pending_commits.retain(|p| {
+            let at = match p {
+                PendingCommit::Item { created_at, .. } | PendingCommit::Outfit { created_at, .. } => *created_at,
+            };
+            now.duration_since(at) < PENDING_COMMIT_TIMEOUT
+        });
+        if self.pending_commits.len() < before {
+            self.toast("Game bridge command timed out — please retry", true);
+        }
+
         if crate::debug_report::take_save_request() {
             self.save_debug_report();
         }
@@ -200,31 +252,153 @@ impl BodySorStudio {
             if now.duration_since(self.last_sync) >= Duration::from_millis(250) {
                 self.last_sync = now;
                 let snap = bodysor_bridge::snapshot();
-                let just_connected = !self.auto_loaded_once && snap.game_connected && snap.metaped_ready;
-                let char_switched = self.last_game_character.as_ref().is_some_and(|c| *c != snap.active_character);
                 self.game_connected = snap.game_connected;
                 self.metaped_ready = snap.metaped_ready;
                 self.bodyshape_ready = snap.bodyshape_ready;
                 self.pose_morphs_ready = snap.pose_morphs_ready;
                 self.live_worn_count = snap.worn_hashes.len();
                 self.outfit_stripped = snap.outfit_stripped;
-                if snap.game_connected {
-                    if just_connected || char_switched {
+
+                // Only auto-load once a known character (Jason or Lucia) is confirmed.
+                // If the first snapshot had an unknown character, keep waiting until known.
+                if snap.game_connected && snap.metaped_ready && snap.character_known {
+                    if !self.auto_loaded_once {
                         self.auto_loaded_once = true;
                         self.last_game_character = Some(snap.active_character.clone());
+                        self.pending_char_switch = None;
                         self.state.active_character = snap.active_character;
                         self.auto_load_active_character();
                         self.version = self.version.wrapping_add(1);
+                    } else if self.last_game_character.as_ref() != Some(&snap.active_character) {
+                        // Require 2 consecutive matching snapshots (500ms) so transient ped swaps
+                        // during cutscenes or loading never cause us to fight the game.
+                        match &mut self.pending_char_switch {
+                            Some((cand, count)) if *cand == snap.active_character => {
+                                *count += 1;
+                                if *count >= 2 {
+                                    let next_char = cand.clone();
+                                    self.pending_char_switch = None;
+                                    self.last_game_character = Some(next_char.clone());
+                                    self.state.active_character = next_char;
+                                    self.auto_load_active_character();
+                                    self.version = self.version.wrapping_add(1);
+                                }
+                            }
+                            _ => {
+                                self.pending_char_switch = Some((snap.active_character.clone(), 1));
+                            }
+                        }
+                    } else {
+                        self.pending_char_switch = None;
                     }
+                } else {
+                    self.pending_char_switch = None;
                 }
-                bodysor_bridge::enqueue(BridgeCmd::SyncFromGame);
+
+                // Only enqueue SyncFromGame when the script-thread bridge is alive (and
+                // enqueue() itself coalesces duplicates and bounds queue length).
+                if bodysor_bridge::is_alive() {
+                    bodysor_bridge::enqueue(BridgeCmd::SyncFromGame);
+                }
             }
+        }
+    }
+
+    #[cfg(windows)]
+    fn snapshot_keys(&mut self) {
+        for vk in 0..256usize {
+            self.keys_prev[vk] = crate::poll::down(vk as u8);
+        }
+        self.repeat_vk = None;
+    }
+
+    /// Returns true on rising edge OR key-repeat for a held key.
+    #[cfg(windows)]
+    fn key_edge_or_repeat(&mut self, vk: u8, now: Instant) -> bool {
+        let down = crate::poll::down(vk);
+        let prev = self.keys_prev[vk as usize];
+        if down && !prev {
+            self.repeat_vk = Some(vk);
+            self.repeat_next_at = now + Duration::from_millis(REPEAT_INITIAL_MS);
+            return true;
+        }
+        if down && self.repeat_vk == Some(vk) && now >= self.repeat_next_at {
+            self.repeat_next_at = now + Duration::from_millis(REPEAT_STEP_MS);
+            return true;
+        }
+        if !down && self.repeat_vk == Some(vk) {
+            self.repeat_vk = None;
+        }
+        false
+    }
+
+    fn apply_wheel_to_active_list(&mut self, delta_rows: i32) -> bool {
+        let total = self.last_list_total;
+        let vis = self.last_list_visible;
+        match self.tab {
+            MainTab::Wardrobe | MainTab::Store | MainTab::Hairstyles | MainTab::Makeup | MainTab::Accessories => {
+                self.item_scroll.wheel(delta_rows, total, vis)
+            }
+            MainTab::FaceDetails => {
+                if self.face_subtab == FaceSubTab::Morphs {
+                    self.slider_scroll.wheel(delta_rows, total, vis)
+                } else {
+                    self.item_scroll.wheel(delta_rows, total, vis)
+                }
+            }
+            MainTab::Outfits => self.outfit_scroll.wheel(delta_rows, total, vis),
+            MainTab::Body => self.slider_scroll.wheel(delta_rows, total, vis),
+            MainTab::SavedCharacters => self.saved_scroll.wheel(delta_rows, total, vis),
+            MainTab::Admin => self.admin_scroll.wheel(delta_rows, total, vis),
+            _ => false,
+        }
+    }
+
+    fn focus_rects(&self) -> Vec<FocusRect> {
+        self.hits
+            .iter()
+            .map(|h| FocusRect { x0: h.x0, y0: h.y0, x1: h.x1, y1: h.y1 })
+            .collect()
+    }
+
+    fn step_focus(&mut self, dir: NavDir) {
+        let rects = self.focus_rects();
+        let next = move_focus(&rects, self.focused_hit, dir);
+        if next != self.focused_hit {
+            self.focused_hit = next;
+            if let Some(fi) = next
+                && let Some(hb) = self.hits.get(fi).cloned()
+            {
+                if let HitAction::SelectItemRow(idx) = hb.action {
+                    self.item_cursor = idx;
+                    self.item_scroll.ensure_visible(idx, self.last_list_total, self.last_list_visible);
+                    let items = self.filtered_items_cached();
+                    if let Some(&id) = items.get(idx) {
+                        self.trigger_focus_preview(id);
+                    }
+                } else if let HitAction::SelectOutfitRow(idx) = hb.action {
+                    self.outfit_cursor = idx;
+                    self.outfit_scroll.ensure_visible(idx, self.last_list_total, self.last_list_visible);
+                }
+            }
+            self.version = self.version.wrapping_add(1);
         }
     }
 
     #[cfg(windows)]
     pub fn poll_input(&mut self, pads: &mut crate::poll::Pads) {
         use crate::knobs;
+        let now = Instant::now();
+
+        // Point #4: Gate ALL input on game window focus.
+        if !crate::poll::focused() {
+            self.dragging_slider = None;
+            self.mouse_was_down = false;
+            knobs::set_typing(false);
+            self.snapshot_keys();
+            return;
+        }
+
         // Global open/close key (default F3)
         let open_vk = self.state.settings.open_key.clamp(1, 254) as u8;
         let open_down = crate::poll::down(open_vk);
@@ -237,6 +411,9 @@ impl BodySorStudio {
                 self.push_camera();
                 self.version = self.version.wrapping_add(1);
             }
+            self.open_key_was_down = open_down;
+            self.snapshot_keys();
+            return;
         }
         self.open_key_was_down = open_down;
 
@@ -251,11 +428,14 @@ impl BodySorStudio {
         self.report_key_was_down = rep_down;
 
         if !self.open {
+            knobs::set_typing(false);
+            self.snapshot_keys();
             return;
         }
 
         // Key rebinding mode
         if self.rebinding_open_key {
+            knobs::set_typing(true);
             for vk in 0x08u8..=0xFEu8 {
                 let d = crate::poll::down(vk);
                 if d && !self.keys_prev[vk as usize] {
@@ -265,133 +445,260 @@ impl BodySorStudio {
                         self.toast(format!("Menu key bound to {}", vk_label(u32::from(vk))), false);
                     }
                     self.rebinding_open_key = false;
+                    knobs::set_typing(false);
                     self.version = self.version.wrapping_add(1);
                     break;
                 }
             }
-            for vk in 0..256usize { self.keys_prev[vk] = crate::poll::down(vk as u8); }
+            self.snapshot_keys();
             return;
         }
 
-        // Mouse position, click, drag, and wheel
-        if let Some((mx, my)) = crate::poll::cursor_pos() {
+        // Point #2 & #6 & #7: Mouse coordinates (overlay-local), clicks (knobs::ll_button),
+        // hover-preview (debounced on actual movement), and dirty-only repainting.
+        if let Some((sx, sy)) = crate::poll::cursor_pos() {
+            let (mx, my) = if let Some(at) = knobs::menu_at() {
+                (sx - at.0, sy - at.1)
+            } else {
+                (sx, sy)
+            };
             if (mx, my) != self.last_mouse {
                 self.last_mouse = (mx, my);
                 if self.dragging_slider.is_some() {
                     self.update_slider_drag(mx);
                 } else {
-                    self.version = self.version.wrapping_add(1);
+                    let new_hov = self.hits.iter().rposition(|h| h.contains(mx, my));
+                    if new_hov != self.hovered_hit {
+                        self.hovered_hit = new_hov;
+                        // Point #6: Hovering a catalog row triggers debounced preview when enabled.
+                        if let Some(hi) = new_hov
+                            && let Some(hb) = self.hits.get(hi).cloned()
+                            && let HitAction::SelectItemRow(idx) = hb.action
+                            && self.state.settings.preview_while_browsing
+                        {
+                            let items = self.filtered_items_cached();
+                            if let Some(&id) = items.get(idx) {
+                                self.trigger_focus_preview(id);
+                            }
+                        }
+                        self.version = self.version.wrapping_add(1);
+                    }
                 }
             }
         }
-        let lmb = crate::poll::down(0x01);
-        if lmb && !self.mouse_was_down {
+
+        let on_title = knobs::title_under_mouse();
+        let lmb = knobs::ll_button(0).unwrap_or_else(|| crate::poll::down(0x01));
+        if on_title && lmb && !self.mouse_was_down {
             let (mx, my) = self.last_mouse;
-            if let Some(hit) = self.hits.iter().rev().find(|h| h.contains(mx, my)).cloned() {
-                self.execute_hit(hit.action);
+            if let Some(hi) = self.hits.iter().rposition(|h| h.contains(mx, my)) {
+                let act = self.hits[hi].action.clone();
+                self.focused_hit = Some(hi);
+                self.execute_hit(act);
+                self.snapshot_keys();
             }
         } else if !lmb && self.mouse_was_down {
             self.dragging_slider = None;
         }
         self.mouse_was_down = lmb;
 
+        // Point #3: Wheel scrolling routed to active list, decoupled from cursor.
         let wheel = knobs::take_wheel();
         if wheel != 0 {
-            if wheel > 0 {
-                self.item_scroll = self.item_scroll.saturating_sub(2);
-            } else {
-                self.item_scroll = self.item_scroll.saturating_add(2);
+            let delta = if wheel > 0 { 2 } else { -2 };
+            if self.apply_wheel_to_active_list(delta) {
+                self.version = self.version.wrapping_add(1);
             }
-            self.version = self.version.wrapping_add(1);
         }
 
-        // Text entry for Search or text-input Modals
+        // Point #4: Text entry for Search or text-input Modals with knobs::set_typing + Backspace repeat.
         let typing_modal = matches!(
             self.modal,
-            ModalKind::NewOutfitName | ModalKind::RenameOutfit(_) | ModalKind::SaveCharName | ModalKind::AdminPinEntry | ModalKind::AdminSetPin | ModalKind::AdminEditPrice(_)
+            ModalKind::NewOutfitName
+                | ModalKind::RenameOutfit(_)
+                | ModalKind::SaveCharName
+                | ModalKind::AdminPinEntry
+                | ModalKind::AdminSetPin
+                | ModalKind::AdminEditPrice(_)
         );
-        if typing_modal || self.search_focused {
+        let typing_active = typing_modal || self.search_focused;
+        knobs::set_typing(typing_active);
+
+        if typing_active {
             let shift_held = crate::poll::down(0x10);
-            for vk in 0x08u8..=0xDFu8 {
+            let bs_fire = self.key_edge_or_repeat(0x08, now);
+            if bs_fire {
+                let target = if typing_modal { &mut self.text_buf } else { &mut self.search_query };
+                if target.pop().is_some() {
+                    self.version = self.version.wrapping_add(1);
+                }
+            }
+            for vk in 0x09u8..=0xDFu8 {
                 let d = crate::poll::down(vk);
                 let edge = d && !self.keys_prev[vk as usize];
-                if !edge { continue; }
-                let target = if typing_modal { &mut self.text_buf } else { &mut self.search_query };
+                if !edge {
+                    continue;
+                }
                 match vk {
-                    0x08 => { target.pop(); self.version = self.version.wrapping_add(1); }
                     0x0D => {
-                        if typing_modal { self.execute_hit(HitAction::ConfirmModal); }
-                        else { self.search_focused = false; self.version = self.version.wrapping_add(1); }
+                        if typing_modal {
+                            self.execute_hit(HitAction::ConfirmModal);
+                        } else {
+                            self.search_focused = false;
+                            self.version = self.version.wrapping_add(1);
+                        }
+                        knobs::set_typing(false);
+                        self.snapshot_keys();
+                        return;
                     }
                     0x1B => {
-                        if typing_modal { self.execute_hit(HitAction::CloseModal); }
-                        else { self.search_focused = false; self.version = self.version.wrapping_add(1); }
+                        if typing_modal {
+                            self.execute_hit(HitAction::CloseModal);
+                        } else {
+                            self.search_focused = false;
+                            self.version = self.version.wrapping_add(1);
+                        }
+                        knobs::set_typing(false);
+                        self.snapshot_keys();
+                        return;
                     }
-                    0x20 => { if target.len() < 48 { target.push(' '); self.version = self.version.wrapping_add(1); } }
-                    0x30..=0x39 => { if target.len() < 48 { target.push((vk) as char); self.version = self.version.wrapping_add(1); } }
+                    0x20 => {
+                        let target = if typing_modal { &mut self.text_buf } else { &mut self.search_query };
+                        if target.len() < 48 { target.push(' '); self.version = self.version.wrapping_add(1); }
+                    }
+                    0x30..=0x39 => {
+                        let target = if typing_modal { &mut self.text_buf } else { &mut self.search_query };
+                        if target.len() < 48 { target.push(vk as char); self.version = self.version.wrapping_add(1); }
+                    }
                     0x41..=0x5A => {
+                        let target = if typing_modal { &mut self.text_buf } else { &mut self.search_query };
                         if target.len() < 48 {
                             let ch = if shift_held { vk as char } else { (vk + 32) as char };
                             target.push(ch);
                             self.version = self.version.wrapping_add(1);
                         }
                     }
-                    0xBD => { if target.len() < 48 { target.push(if shift_held { '_' } else { '-' }); self.version = self.version.wrapping_add(1); } }
+                    0xBD => {
+                        let target = if typing_modal { &mut self.text_buf } else { &mut self.search_query };
+                        if target.len() < 48 {
+                            target.push(if shift_held { '_' } else { '-' });
+                            self.version = self.version.wrapping_add(1);
+                        }
+                    }
                     _ => {}
                 }
             }
-            for vk in 0..256usize { self.keys_prev[vk] = crate::poll::down(vk as u8); }
+            self.snapshot_keys();
             return;
         }
 
-        // Keyboard & Controller navigation
+        // Point #5: Full Keyboard & Controller navigation over every page, slider, tab, camera & modal!
         let pad_bits = pads.buttons();
         let pad_edge = pad_bits & !self.pad_prev;
         self.pad_prev = pad_bits;
 
         let key_edge = |vk: u8, prev: &[bool; 256]| crate::poll::down(vk) && !prev[vk as usize];
-        if key_edge(0x1B, &self.keys_prev) || (pad_edge & 0x2000) != 0 {
+
+        // Esc / Backspace / Pad B: close modal or close menu
+        if key_edge(0x1B, &self.keys_prev) || key_edge(0x08, &self.keys_prev) || (pad_edge & 0x2000) != 0 {
             if self.modal != ModalKind::None {
                 self.execute_hit(HitAction::CloseModal);
             } else {
                 self.execute_hit(HitAction::CloseMenu);
             }
-        } else if key_edge(0x0D, &self.keys_prev) || (pad_edge & 0x1000) != 0 {
+            self.snapshot_keys();
+            return;
+        }
+
+        // Enter / Space / Pad A: activate focused control or confirm modal
+        if key_edge(0x0D, &self.keys_prev) || key_edge(0x20, &self.keys_prev) || (pad_edge & 0x1000) != 0 {
             if self.modal != ModalKind::None {
                 self.execute_hit(HitAction::ConfirmModal);
+            } else if let Some(fi) = self.focused_hit
+                && let Some(hb) = self.hits.get(fi).cloned()
+            {
+                self.execute_hit(hb.action);
             } else {
-                let items = self.filtered_items();
+                let items = self.filtered_items_cached();
                 if let Some(&id) = items.get(self.item_cursor) {
                     self.execute_hit(HitAction::PrimaryItemAction(id));
                 }
             }
-        } else if key_edge(0x26, &self.keys_prev) || (pad_edge & 0x0001) != 0 {
-            if self.item_cursor > 0 {
-                self.item_cursor -= 1;
-                let items = self.filtered_items();
-                if let Some(&id) = items.get(self.item_cursor) { self.trigger_focus_preview(id); }
-                self.version = self.version.wrapping_add(1);
-            }
-        } else if key_edge(0x28, &self.keys_prev) || (pad_edge & 0x0002) != 0 {
-            let items = self.filtered_items();
-            if self.item_cursor + 1 < items.len() {
-                self.item_cursor += 1;
-                if let Some(&id) = items.get(self.item_cursor) { self.trigger_focus_preview(id); }
-                self.version = self.version.wrapping_add(1);
-            }
-        } else if (pad_edge & 0x0100) != 0 {
-            // LB: previous tab
-            let pos = MainTab::ALL.iter().position(|&t| t == self.tab).unwrap_or(0);
-            let prev_t = MainTab::ALL[(pos + MainTab::ALL.len() - 1) % MainTab::ALL.len()];
-            self.execute_hit(HitAction::SelectTab(prev_t));
-        } else if (pad_edge & 0x0200) != 0 {
-            // RB: next tab
-            let pos = MainTab::ALL.iter().position(|&t| t == self.tab).unwrap_or(0);
-            let next_t = MainTab::ALL[(pos + 1) % MainTab::ALL.len()];
-            self.execute_hit(HitAction::SelectTab(next_t));
+            self.snapshot_keys();
+            return;
         }
 
-        for vk in 0..256usize { self.keys_prev[vk] = crate::poll::down(vk as u8); }
+        // Tab switching: Q / E or Pad LB / RB (when no modal is open)
+        if self.modal == ModalKind::None {
+            let prev_tab = key_edge(0x51, &self.keys_prev) || (pad_edge & 0x0100) != 0; // Q / LB
+            let next_tab = key_edge(0x45, &self.keys_prev) || (pad_edge & 0x0200) != 0; // E / RB
+            if prev_tab {
+                let pos = MainTab::ALL.iter().position(|&t| t == self.tab).unwrap_or(0);
+                let prev_t = MainTab::ALL[(pos + MainTab::ALL.len() - 1) % MainTab::ALL.len()];
+                self.execute_hit(HitAction::SelectTab(prev_t));
+                self.snapshot_keys();
+                return;
+            } else if next_tab {
+                let pos = MainTab::ALL.iter().position(|&t| t == self.tab).unwrap_or(0);
+                let next_t = MainTab::ALL[(pos + 1) % MainTab::ALL.len()];
+                self.execute_hit(HitAction::SelectTab(next_t));
+                self.snapshot_keys();
+                return;
+            }
+
+            // Camera rotate ([ / ] or Pad X / Y) and zoom (PageUp / PageDown)
+            if self.key_edge_or_repeat(0xDB, now) || (pad_edge & 0x4000) != 0 {
+                self.execute_hit(HitAction::CameraYaw(-15.0));
+            } else if self.key_edge_or_repeat(0xDD, now) || (pad_edge & 0x8000) != 0 {
+                self.execute_hit(HitAction::CameraYaw(15.0));
+            } else if self.key_edge_or_repeat(0x21, now) {
+                self.execute_hit(HitAction::CameraZoom(0.15));
+            } else if self.key_edge_or_repeat(0x22, now) {
+                self.execute_hit(HitAction::CameraZoom(-0.15));
+            }
+        }
+
+        // Focused slider Left / Right adjustment with key repeat!
+        let focused_slider = self.focused_hit.and_then(|fi| {
+            self.hits.get(fi).and_then(|hb| match hb.action {
+                HitAction::DragSlider { target, .. } => Some(target),
+                _ => None,
+            })
+        });
+
+        let up = self.key_edge_or_repeat(0x26, now) || (pad_edge & 0x0001) != 0;
+        let down = self.key_edge_or_repeat(0x28, now) || (pad_edge & 0x0002) != 0;
+        let left = self.key_edge_or_repeat(0x25, now) || (pad_edge & 0x0004) != 0;
+        let right = self.key_edge_or_repeat(0x27, now) || (pad_edge & 0x0008) != 0;
+        let tab_key = self.key_edge_or_repeat(0x09, now);
+
+        if let Some(target) = focused_slider {
+            if left {
+                self.step_slider_by_delta(target, -1.0);
+            } else if right {
+                self.step_slider_by_delta(target, 1.0);
+            } else if up {
+                self.step_focus(NavDir::Up);
+            } else if down {
+                self.step_focus(NavDir::Down);
+            } else if tab_key {
+                self.step_focus(if shift { NavDir::Prev } else { NavDir::Next });
+            }
+        } else if up {
+            self.step_focus(NavDir::Up);
+        } else if down {
+            self.step_focus(NavDir::Down);
+        } else if left {
+            self.step_focus(NavDir::Left);
+        } else if right {
+            self.step_focus(NavDir::Right);
+        } else if tab_key {
+            self.step_focus(if shift { NavDir::Prev } else { NavDir::Next });
+        }
+
+        for vk in 0..256usize {
+            self.keys_prev[vk] = crate::poll::down(vk as u8);
+        }
     }
 
     pub fn paint(&mut self, width: u32, height: u32, fonts: &StudioFonts) -> Layers {

@@ -131,6 +131,9 @@ pub fn bodysor_tick() {
     }
 }
 
+static BODYSOR_FRAME_CACHE: std::sync::Mutex<Option<(u64, u32, u32, std::sync::Arc<paint::Layers>)>> =
+    std::sync::Mutex::new(None);
+
 pub fn bodysor_frame(width: u32, height: u32) -> Option<Frame> {
     let mut guard = BODYSOR_STUDIO.lock().unwrap_or_else(|e| e.into_inner());
     let studio = guard.get_or_insert_with(bodysor_ui::BodySorStudio::new);
@@ -144,8 +147,21 @@ pub fn bodysor_frame(width: u32, height: u32) -> Option<Frame> {
         let src = app::system_fonts();
         *fg = Some((height, bodysor_ui::StudioFonts::new(src.as_ref(), s)));
     }
+    let mut cache = BODYSOR_FRAME_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cv, cw, ch, ref cached)) = *cache
+        && cv == studio.version
+        && cw == width
+        && ch == height
+    {
+        return Some(Frame {
+            version: studio.version,
+            layers: std::sync::Arc::clone(cached),
+            origin: Some((0, 0)),
+        });
+    }
     let fonts = &fg.as_ref().unwrap().1;
     let layers = std::sync::Arc::new(studio.paint(width, height, fonts));
+    *cache = Some((studio.version, width, height, std::sync::Arc::clone(&layers)));
     Some(Frame {
         version: studio.version,
         layers,

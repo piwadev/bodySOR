@@ -103,11 +103,9 @@ static CUSTOM_OPEN_HOLD: AtomicBool = AtomicBool::new(false);
 /// keeps a foreign overlay's menu (the scalers' key) from opening
 /// under it. A key the menu consumes must never also reach the title;
 /// everything else passes.
-const MASKED_VKS: [i32; 17] = [
-    0x08, 0x0D, 0x25, 0x26, 0x27, 0x28, 0x2E, // Back, Enter, arrows, Delete
-    0x60, 0x62, 0x64, 0x65, 0x66, 0x68, // numpad 0, 2, 4, 5, 6, 8
-    0x48, 0x4A, 0x71, // H, J, F2
-    0x77, // F8
+const MASKED_VKS: [i32; 9] = [
+    0x08, 0x09, 0x0D, 0x1B, // Back, Tab, Enter, Esc
+    0x25, 0x26, 0x27, 0x28, 0x2E, // arrows, Delete
 ];
 /// The pad buttons the menu masks while open that were down at the
 /// close: they stay hidden until let go.
@@ -1119,33 +1117,16 @@ fn ctrl_really_down() -> bool {
 /// the game's own (it enters vehicles), Ctrl+F is the menu's search,
 /// and only the chord may be kept. While typing, every typing key.
 fn emote_owns_pad() -> bool {
-    cptn_trainer_menu::emotewheel::wheel_open() || cptn_trainer_menu::emotewheel::locker_open()
+    false
 }
 
 fn menu_key_blocked(vk: i32) -> bool {
-    if cptn_trainer_menu::emotewheel::locker_open()
-        && (typing_key(vk) || matches!(vk, 0x08 | 0x09 | 0x0D | 0x21..=0x28 | 0xBC | 0xBE))
-    {
-        return true;
-    }
-    if cptn_trainer_menu::emotewheel::wheel_open()
-        && matches!(
-            vk,
-            0x09 | 0x1B | 0x21 | 0x22 | 0x31..=0x38 | 0x45 | 0x46 | 0x51 | 0x52 | 0x59 | 0x5A | 0xBC | 0xBE
-        )
-    {
-        return true;
-    }
+    // bodySOR standalone: never intercept viseSOR's emote wheel or locker keys.
     if cptn_trainer_menu::knobs::typing() && typing_key(vk) {
         return true;
     }
     if !cptn_trainer_menu::is_open() {
-        // The hook is system-wide: the editor keeps its keys only while
-        // the game is in front, and never an Alt chord (Alt+Tab).
-        let ll = cptn_trainer_menu::knobs::ll_key;
-        return cptn_trainer_menu::spooner::editor_blocks(vk)
-            && !(ll(0x12) || ll(0xA4) || ll(0xA5))
-            && foreground_is_here();
+        return false;
     }
     let ll = cptn_trainer_menu::knobs::ll_key;
     let full = cptn_trainer_menu::knobs::block_game_input() && foreground_is_here();
@@ -1153,9 +1134,7 @@ fn menu_key_blocked(vk: i32) -> bool {
     let ctrl = ll(0x11) || ctrl_really_down();
     let shift = ll(0x10);
     let alt = ll(0x12);
-    let old_mask = MASKED_VKS.contains(&vk)
-        || (vk == 0x46 && ctrl_really_down())
-        || cptn_trainer_menu::keybinds::custom_open_vk().is_some_and(|k| i32::from(k) == vk);
+    let old_mask = MASKED_VKS.contains(&vk);
     menu_open_blocks(vk, full, old_mask, win, ctrl, shift, alt)
 }
 
@@ -1425,18 +1404,13 @@ fn pad_visible(buttons: u32) -> u32 {
 /// when RB goes down first; RB itself reaches the title for the instant
 /// before B lands (and B pressed before RB leaks too) — a pad cannot be
 /// read ahead of its own buttons.
-fn wheel_chord(buttons: u16) -> u16 {
-    const RB_B: u16 = 0x0200 | 0x2000;
-    if cptn_trainer_menu::emotewheel::wheel_enabled() && buttons & RB_B == RB_B {
-        RB_B
-    } else {
-        0
-    }
+fn wheel_chord(_buttons: u16) -> u16 {
+    0
 }
 
 /// The spooner editor flies with the pad while the menu is closed.
 fn editor_owns_pad() -> bool {
-    cptn_trainer_menu::spooner::editor_on() && !cptn_trainer_menu::is_open()
+    false
 }
 
 /// `IGameInputReading::GetGamepadState`: the reading's state, its menu
@@ -1521,20 +1495,31 @@ fn find_pad_slots(base: usize) -> Vec<usize> {
         let mut i = 0usize;
         while i + READING_SLOTS * 8 <= bytes.len() {
             // A vtable starts after a non-pointer: a run's start only.
-            if (i >= 8 && is_code(word(i - 8))) || !(0..READING_SLOTS).all(|k| is_code(word(i + k * 8))) {
+            // Allow SLOT_GAMEPAD_STATE to point outside this module's code when a
+            // coexisting SOR DLL already chained it.
+            let others_in_code = (0..READING_SLOTS)
+                .filter(|&k| k != SLOT_GAMEPAD_STATE)
+                .all(|k| is_code(word(i + k * 8)));
+            let gp_ptr = word(i + SLOT_GAMEPAD_STATE * 8);
+            if (i >= 8 && is_code(word(i - 8))) || !others_in_code || gp_ptr < 0x10000 {
                 i += 8;
                 continue;
             }
             let mut kind = [0u8; 24];
             let mut gamepad = [0u8; 3];
+            let gp_in_code = is_code(gp_ptr);
+            let gp_ok = if gp_in_code {
+                read_mem(gp_ptr as usize, &mut gamepad) && gamepad == [0x48, 0x85, 0xD2]
+            } else {
+                // Already hooked by another DLL; verify the detour target is readable.
+                read_mem(gp_ptr as usize, &mut gamepad)
+            };
             if read_mem(word(i + SLOT_INPUT_KIND * 8) as usize, &mut kind)
-                && read_mem(word(i + SLOT_GAMEPAD_STATE * 8) as usize, &mut gamepad)
                 // mov e?x, 0x10 / mov e?x, 0x40000 — keyboard or gamepad
                 && holds(&kind, &[0x10, 0, 0, 0])
                 && holds(&kind, &[0, 0, 4, 0])
                 && kind.contains(&0xC3)
-                // test rdx, rdx
-                && gamepad == [0x48, 0x85, 0xD2]
+                && gp_ok
             {
                 found.push(start + i + SLOT_GAMEPAD_STATE * 8);
             }

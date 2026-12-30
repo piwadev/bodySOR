@@ -33,6 +33,14 @@ impl PreviewController {
         self.active.as_ref()
     }
 
+    /// Immediately applies a manual temporary preview (used when user clicks a row
+    /// while "Preview while browsing" is turned off).
+    pub fn apply_manual(&mut self, target: PreviewTarget) -> PreviewAction {
+        self.pending = None;
+        self.active = Some(target.clone());
+        PreviewAction::ApplyTemporary(target)
+    }
+
     pub fn is_previewing_item(&self, item_id: u32) -> bool {
         self.active
             .as_ref()
