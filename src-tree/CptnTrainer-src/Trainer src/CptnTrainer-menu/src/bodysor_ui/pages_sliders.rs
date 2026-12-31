@@ -43,7 +43,7 @@ impl BodySorStudio {
         let s = fonts.scale;
         let mx = self.last_mouse.0;
         let my = self.last_mouse.1;
-        let pad = sc(4.0, s);
+        let pad = sc(0.0, s);
 
         let hov = mx >= x && mx < x + w && my >= y && my < y + h && !cv.y_clipped(my);
         let focused = self.focused_hit.and_then(|fi| self.hits.get(fi)).is_some_and(|hb| {
@@ -130,7 +130,7 @@ impl BodySorStudio {
         // Subtab row: Body Morphs (36) | Height & Fit | Presets  + Save / Cancel
         let mut bx = x;
         for (st, lbl, bw) in [
-            (SliderSubTab::Body, "Body Morphs", sc(112.0, s)),
+            (SliderSubTab::Body, "Body morphs", sc(112.0, s)),
             (SliderSubTab::HeightAndFit, "Height & Fit", sc(106.0, s)),
             (SliderSubTab::Presets, "Presets", sc(82.0, s)),
         ] {
@@ -230,13 +230,14 @@ impl BodySorStudio {
                 let mut ry = cy + sc(6.0, s);
                 let h_max = self.state.admin.slider_limits.height_max_pct.min(HEIGHT_MAX_PCT);
                 self.draw_slider_row(
-                    cv, x, ry, w, row_h, "Character Height",
+                    cv, x, ry, w, row_h, "Character height",
                     self.height_pct, HEIGHT_MIN_PCT, h_max, "%",
                     DragTarget::Height, fonts,
                 );
                 ry += row_h + sc(6.0, s);
-                cv.text(&fonts.small, x + sc(12.0, s), ry, "CLOTHES FIT & AXIAL REACH (cm)", TEXT_MUTED);
-                ry += sc(20.0, s);
+                fill_rect(cv, x, ry + sc(4.0, s), w, 1, HAIRLINE);
+                cv.text(&fonts.small, x, ry + sc(28.0, s), "Clothes fit (cm)", TEXT_MUTED);
+                ry += sc(36.0, s);
 
                 let rem_h = (cy + list_h - ry).max(row_h);
                 let visible = (rem_h / row_h).max(1) as usize;
@@ -272,9 +273,9 @@ impl BodySorStudio {
                     self.begin_list_row(pi);
                     let ry = sv.y(pi - scroll);
                     let hov = mx >= x && mx < x + w && my >= ry && my < ry + row_h;
-                    fill_rect(cv, x + 1, ry + 1, w - 2, row_h - 2, if hov { BG_HOVER } else { BG_SURFACE });
-                    cv.text(&fonts.heading, x + sc(14.0, s), ry + sc(9.0, s), preset.name, TEXT_PRI);
-                    draw_text_clipped(cv, &fonts.small, x + sc(14.0, s), ry + sc(32.0, s), w - sc(130.0, s), preset.description, TEXT_SEC);
+                    fill_round(cv, x, ry + sc(3.0, s), w - sc(8.0, s), row_h - sc(6.0, s), sc(10.0, s) as f32, if hov { BG_HOVER } else { BG_SURFACE });
+                    cv.text(&fonts.heading, x + sc(14.0, s), ry + sc(24.0, s), preset.name, TEXT_PRI);
+                    draw_text_clipped(cv, &fonts.small, x + sc(14.0, s), ry + sc(43.0, s), w - sc(130.0, s), preset.description, TEXT_SEC);
                     let bw = sc(92.0, s);
                     let bh = sc(28.0, s);
                     let bx = x + w - sc(12.0, s) - bw;
@@ -302,7 +303,7 @@ impl BodySorStudio {
         let mut bx = x;
         for (st, lbl, bw) in [
             (FaceSubTab::Morphs, "Face", sc(132.0, s)),
-            (FaceSubTab::FacialHair, "Facial Hair", sc(96.0, s)),
+            (FaceSubTab::FacialHair, "Facial hair", sc(96.0, s)),
             (FaceSubTab::Tattoos, "Tattoos", sc(84.0, s)),
         ] {
             let act = self.face_subtab == st;

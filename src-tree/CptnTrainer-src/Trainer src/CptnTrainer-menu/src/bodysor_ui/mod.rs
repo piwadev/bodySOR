@@ -6,6 +6,7 @@ pub mod item_thumbs;
 pub mod share_http;
 pub mod focus;
 pub mod scroll;
+pub mod sidebar;
 pub mod pages_catalog;
 pub mod pages_sliders;
 pub mod pages_system;
@@ -119,6 +120,10 @@ pub struct BodySorStudio {
     /// Viewport and hit range of the main list drawn in the current frame.
     pub painted_list_clip: Option<(i32, i32, usize, usize)>,
     pub camera_wheel_rest: i32,
+    pub sidebar_anim: sidebar::SidebarAnim,
+    pub sidebar_animate: bool,
+    pub sidebar_rect: (i32, i32, i32, i32),
+    pub sidebar_tooltip: Option<(usize, i32, i32)>,
     pub dropdown_focus: Option<usize>,
     pub scroll_focus_row: Option<(usize, usize)>,
     pub last_list_total: usize,
@@ -277,6 +282,10 @@ impl BodySorStudio {
             category_scroll: ListScroll::default(),
             painted_list_clip: None,
             camera_wheel_rest: 0,
+            sidebar_anim: sidebar::SidebarAnim::default(),
+            sidebar_animate: false,
+            sidebar_rect: (0, 0, 0, 0),
+            sidebar_tooltip: None,
             dropdown_focus: None,
             scroll_focus_row: None,
             last_list_total: 0,
@@ -622,6 +631,10 @@ impl BodySorStudio {
             self.version = self.version.wrapping_add(1);
         }
         if self.tick_smooth_scroll(now) {
+            self.version = self.version.wrapping_add(1);
+        }
+        self.sidebar_animate = true;
+        if self.sidebar_anim.tick(now) {
             self.version = self.version.wrapping_add(1);
         }
 
@@ -1474,30 +1487,17 @@ impl BodySorStudio {
         fill_round(&mut cv, px, py, panel_w, panel_h, radius, BG_PANEL);
         draw_neon_border(&mut cv, px, py, panel_w, panel_h, radius, s, true);
 
-        // Header: red rounded 'b' logo badge + 'body' (white) + 'SOR' (crimson red)
         let hdr_h = sc(68.0, s);
         let pad = sc(22.0, s);
-        let title_y = baseline_center(py, hdr_h, &fonts.title);
-        let mark = sc(30.0, s);
-        let mx0 = px + pad;
-        let my0 = py + (hdr_h - mark) / 2;
-        fill_round(&mut cv, mx0, my0, mark, mark, sc(8.0, s) as f32, RED);
-        let b_w = fonts.heading.measure("b") as i32;
-        cv.text(&fonts.heading, mx0 + (mark - b_w) / 2, baseline_center(my0, mark, &fonts.heading), "b", TEXT_PRI);
-        let wx = mx0 + mark + sc(12.0, s);
-        cv.text(&fonts.title, wx, title_y, "body", TEXT_PRI);
-        let bw = fonts.title.measure("body") as i32;
-        cv.text(&fonts.title, wx + bw, title_y, "SOR", RED);
-        let sor_w = fonts.title.measure("SOR") as i32;
 
         let who = self.state.active_character.display_name();
         let bal = self.state.wallet_balance;
         let bal_txt = if self.state.settings.free_mode {
             format!("{who}   ·   Free mode")
         } else {
-            format!("{who}   ·   ${bal}")
+            format!("{who}   ·   ${}", money(bal))
         };
-        let who_x = wx + bw + sor_w + sc(16.0, s);
+        let who_x = px + sidebar::width(width, height, s, panel_w) + sc(12.0, s);
         cv.text(&fonts.small, who_x, baseline_center(py, hdr_h, &fonts.small), &bal_txt, TEXT_SEC);
 
         // Header right: close, and the "Preview while browsing" switch.
@@ -1524,70 +1524,23 @@ impl BodySorStudio {
         draw_switch(&mut cv, pwb_on, sw_x, sw_y, sw_w, sw_h);
         self.hits.push(HitBox { x0: lbl_x - sc(6.0, s), y0: close_y, x1: sw_x + sw_w + sc(4.0, s), y1: close_y + close_w, action: HitAction::TogglePreviewWhileBrowsing });
 
-        fill_rect(&mut cv, px + pad, py + hdr_h, panel_w - pad * 2, 1, HAIRLINE);
+        let header_line_x = px + sidebar::width(width, height, s, panel_w) + sc(12.0, s);
+        fill_rect(&mut cv, header_line_x, py + hdr_h, px + panel_w - pad - header_line_x, 1, HAIRLINE);
 
-        // Body: slim navigation rail + content
+        // Standalone navigation panel with the brand at the top.
         let body_y = py + hdr_h + 1;
         let body_h = (py + panel_h - body_y - sc(12.0, s)).max(sc(200.0, s));
-        let rail_w = sc(196.0, s);
-
-        let tab_h = ((body_h - sc(32.0, s)) / MainTab::ALL.len() as i32).clamp(sc(32.0, s), sc(46.0, s));
-        for (i, &tab) in MainTab::ALL.iter().enumerate() {
-            let ty = body_y + sc(16.0, s) + (i as i32) * tab_h;
-            let rx0 = px + sc(12.0, s);
-            let rw = rail_w - sc(20.0, s);
-            let rh = tab_h - sc(4.0, s);
-            let active = self.tab == tab;
-            let hov = mx >= rx0 && mx < rx0 + rw && my >= ty && my < ty + rh;
-            if active {
-                fill_round(&mut cv, rx0, ty, rw, rh, sc(10.0, s) as f32, [214, 34, 54, 46]);
-                draw_neon_border(&mut cv, rx0, ty, rw, rh, sc(10.0, s) as f32, s, false);
-                let ih = sc(18.0, s);
-                fill_round(&mut cv, rx0 + sc(2.0, s), ty + (rh - ih) / 2, sc(3.0, s).max(2), ih, 1.5, RED_BRIGHT);
-            } else if hov {
-                fill_round(&mut cv, rx0, ty, rw, rh, sc(10.0, s) as f32, [255, 255, 255, 12]);
-            }
-            let ico_sz = sc(17.0, s).max(12);
-            let ico_col = if active { TEXT_PRI } else if hov { TEXT_PRI } else { TEXT_MUTED };
-            draw_tab_icon(&mut cv, tab, rx0 + sc(16.0, s), ty + (rh - ico_sz) / 2, ico_sz, ico_col);
-            let lbl_col = if active || hov { TEXT_PRI } else { TEXT_SEC };
-            draw_text_clipped(
-                &mut cv,
-                if active { &fonts.heading } else { &fonts.body },
-                rx0 + sc(46.0, s),
-                baseline_center(ty, rh, &fonts.body),
-                rw - sc(54.0, s),
-                tab_display_label(tab),
-                lbl_col,
-            );
-            self.hits.push(HitBox {
-                x0: rx0,
-                y0: ty,
-                x1: rx0 + rw,
-                y1: ty + rh,
-                action: HitAction::SelectTab(tab),
-            });
-        }
-
-        // Small subtle bodySOR wordmark at the bottom of the sidebar (above controller hint bar)
-        {
-            let wm_y = py + panel_h - sc(if self.controller_mode { 56.0 } else { 24.0 }, s);
-            let b_txt = "body";
-            let s_txt = "SOR";
-            let bw_m = fonts.heading.measure(b_txt) as i32;
-            let sw_m = fonts.heading.measure(s_txt) as i32;
-            let wm_x = px + (rail_w - (bw_m + sw_m)) / 2;
-            cv.text(&fonts.heading, wm_x, wm_y, b_txt, [215, 213, 210, 210]);
-            cv.text(&fonts.heading, wm_x + bw_m, wm_y, s_txt, [214, 34, 54, 225]);
-        }
+        let rail_w = sidebar::width(width, height, s, panel_w);
+        self.paint_sidebar(&mut cv, width, height, px, py, panel_w, panel_h, fonts);
 
         // Main page content area
         let cx = px + rail_w + sc(12.0, s);
         let cy = body_y + sc(20.0, s);
         let cw = (px + panel_w - cx - sc(24.0, s)).max(sc(200.0, s));
-        let ch = (body_h - sc(if self.controller_mode { 68.0 } else { 28.0 }, s)).max(sc(160.0, s));
+        let ch = (body_h - sc(if self.controller_mode { 92.0 } else { 28.0 }, s)).max(sc(160.0, s));
 
         self.panel_bottom = py + panel_h;
+        self.last_panel_x1 = px + panel_w;
         self.focus_state.content_start = self.hits.len();
         match self.tab {
             MainTab::Overview => self.paint_overview(&mut cv, cx, cy, cw, ch, fonts),
@@ -1608,6 +1561,7 @@ impl BodySorStudio {
 
         self.end_list_rows();
         self.focus_state.content_end = self.hits.len();
+        self.paint_sidebar_tooltip(&mut cv, fonts);
 
         if self.category_menu_open {
             self.paint_category_menu(&mut cv, fonts);
@@ -1650,6 +1604,7 @@ impl BodySorStudio {
             let area_x0 = px + panel_w;
             let bx = area_x0 + ((width as i32 - area_x0) - bar_w) / 2;
             let by = height as i32 - margin - bh;
+            let bx = bx.max(area_x0 + sc(12.0, s));
             for (k, a) in [(6.0, 14u8), (3.0, 22)] {
                 let e = sc(k, s);
                 fill_round(&mut cv, bx - e, by - e + sc(3.0, s), bar_w + e * 2, bh + e * 2, bh as f32 / 2.0 + e as f32, [0, 0, 0, a]);
@@ -1697,12 +1652,9 @@ impl BodySorStudio {
 
         // Controller button hints bar (shown immediately when controller input is active)
         if self.controller_mode {
-            let bar_h = sc(30.0, s);
-            let bar_y = py + panel_h - bar_h - sc(10.0, s);
-            let bar_x = px + sc(14.0, s);
-            let bar_w = panel_w - sc(28.0, s);
-            fill_round(&mut cv, bar_x, bar_y, bar_w, bar_h, sc(10.0, s) as f32, BG_SURFACE);
-            stroke_round(&mut cv, bar_x, bar_y, bar_w, bar_h, sc(10.0, s) as f32, 1.0, HAIRLINE);
+            let line_h = sc(28.0, s);
+            let bar_x = px + rail_w + sc(12.0, s);
+            let bar_w = px + panel_w - sc(24.0, s) - bar_x;
             let has_cats = matches!(
                 self.tab,
                 MainTab::Wardrobe | MainTab::Store | MainTab::Hairstyles | MainTab::Makeup | MainTab::Accessories
@@ -1739,29 +1691,74 @@ impl BodySorStudio {
                     ("A", "Confirm"), ("B", "Cancel"), ("X", "Paste"),
                 ],
             };
+            // Wrap hints within the content column so the sidebar stays separate.
+            let mut placed: Vec<(&str, &str, i32, i32)> = Vec::new();
             let mut hx = bar_x + sc(10.0, s);
-            let badge_h = sc(18.0, s);
-            let badge_y = bar_y + (bar_h - badge_h) / 2;
+            let mut line = 0;
             for (key_lbl, desc_lbl) in hints {
                 let kw = fonts.small.measure(key_lbl) as i32 + sc(12.0, s);
                 let dw = fonts.small.measure(desc_lbl) as i32;
-                if hx + kw + sc(6.0, s) + dw > bar_x + bar_w - sc(8.0, s) {
-                    break;
+                if hx + kw + sc(5.0, s) + dw > bar_x + bar_w - sc(10.0, s)
+                    && hx > bar_x + sc(10.0, s)
+                {
+                    line += 1;
+                    hx = bar_x + sc(10.0, s);
                 }
+                placed.push((key_lbl, desc_lbl, hx, line));
+                hx += kw + sc(5.0, s) + dw + sc(14.0, s);
+            }
+            // Balance two lines so the last line doesn't hold only a couple of hints.
+            if line == 1 {
+                let widths: Vec<i32> = placed.iter()
+                    .map(|&(k, d, _, _)| fonts.small.measure(k) + sc(12.0, s) + sc(5.0, s) + fonts.small.measure(d))
+                    .collect();
+                let gap = sc(14.0, s);
+                let total: i32 = widths.iter().sum::<i32>() + gap * (widths.len().saturating_sub(1) as i32);
+                let mut best = 1;
+                let mut best_diff = i32::MAX;
+                let mut acc = 0;
+                for split in 1..widths.len() {
+                    acc += widths[split - 1] + if split > 1 { gap } else { 0 };
+                    let rest = total - acc - gap;
+                    if (acc - rest).abs() < best_diff {
+                        best_diff = (acc - rest).abs();
+                        best = split;
+                    }
+                }
+                let mut xh = bar_x + sc(10.0, s);
+                for (i, p) in placed.iter_mut().enumerate() {
+                    if i == best {
+                        xh = bar_x + sc(10.0, s);
+                    }
+                    p.2 = xh;
+                    p.3 = if i < best { 0 } else { 1 };
+                    xh += widths[i] + gap;
+                }
+            }
+            let bar_h = line_h * (line + 1) + sc(4.0, s);
+            let bar_y = py + panel_h - bar_h - sc(12.0, s);
+            fill_round(&mut cv, bar_x, bar_y, bar_w, bar_h, sc(10.0, s) as f32, BG_SURFACE);
+            stroke_round(&mut cv, bar_x, bar_y, bar_w, bar_h, sc(10.0, s) as f32, 1.0, HAIRLINE);
+            let badge_h = sc(20.0, s);
+            for (key_lbl, desc_lbl, hx, line) in placed {
+                let ly = bar_y + sc(2.0, s) + line * line_h;
+                let badge_y = ly + (line_h - badge_h) / 2;
+                let base = sidebar::text_baseline(ly, line_h, &fonts.small);
+                let kw = fonts.small.measure(key_lbl) as i32 + sc(12.0, s);
                 fill_round(&mut cv, hx, badge_y, kw, badge_h, sc(5.0, s) as f32, BG_ELEVATED);
                 stroke_round(&mut cv, hx, badge_y, kw, badge_h, sc(5.0, s) as f32, 1.0, [255, 255, 255, 36]);
-                cv.text(&fonts.small, hx + sc(6.0, s), baseline_center(badge_y, badge_h, &fonts.small), key_lbl, TEXT_PRI);
-                hx += kw + sc(5.0, s);
-                cv.text(&fonts.small, hx, baseline_center(bar_y, bar_h, &fonts.small), desc_lbl, TEXT_SEC);
-                hx += dw + sc(14.0, s);
+                cv.text(&fonts.small, hx + sc(6.0, s), base, key_lbl, TEXT_PRI);
+                cv.text(&fonts.small, hx + kw + sc(5.0, s), base, desc_lbl, TEXT_SEC);
             }
         }
         // Toast banner
         if let Some((ref msg, is_err, _)) = self.toast {
-            let tw = (fonts.body.measure(msg) as i32 + sc(28.0, s)).min(panel_w - sc(40.0, s));
-            let th = sc(34.0, s);
-            let tx = px + (panel_w - tw) / 2;
-            let ty = py + panel_h - th - sc(20.0, s);
+            let toast_left = px + rail_w + sc(12.0, s);
+            let toast_area = px + panel_w - sc(24.0, s) - toast_left;
+            let tw = (fonts.body.measure(msg) as i32 + sc(28.0, s)).min(toast_area);
+            let th = sc(36.0, s);
+            let tx = toast_left + (toast_area - tw) / 2;
+            let ty = py + panel_h - th - sc(if self.controller_mode { 84.0 } else { 20.0 }, s);
             fill_round(
                 &mut cv,
                 tx,
@@ -1785,7 +1782,7 @@ impl BodySorStudio {
                 &mut cv,
                 &fonts.body,
                 tx + sc(14.0, s),
-                ty + (th - fonts.body.height() as i32) / 2,
+                baseline_center(ty, th, &fonts.body),
                 tw - sc(24.0, s),
                 msg,
                 TEXT_PRI,
@@ -1831,11 +1828,29 @@ impl BodySorStudio {
         let s = fonts.scale;
         let mx = self.last_mouse.0;
         let my = self.last_mouse.1;
-        fill_rect(cv, px, py, pw, ph, MODAL_SCRIM);
+        fill_round(cv, px, py, pw, ph, sc(16.0, s) as f32, MODAL_SCRIM);
+        // Dim only the sidebar extensions above and below the main panel.
+        let (sx0, sy0, sx1, sy1) = self.sidebar_rect;
+        for yy in (sy0..py).chain((py + ph)..sy1) {
+            for xx in sx0..sx1 {
+                if xx < 0 || yy < 0 || xx >= cv.w || yy >= cv.h {
+                    continue;
+                }
+                let at = ((yy * cv.w + xx) * 4) as usize;
+                let alpha = cv.px[at + 3] as u32;
+                if alpha > 0 {
+                    // Preserve the sidebar's antialiased outer silhouette.
+                    for (k, c) in [6u32, 6, 8].iter().enumerate() {
+                        let m = 176 * alpha / 255;
+                        cv.px[at + k] = ((c * m + cv.px[at + k] as u32 * (255 - m)) / 255) as u8;
+                    }
+                }
+            }
+        }
         let is_import = matches!(self.modal, ModalKind::ImportOutfitCode);
         let is_share = matches!(self.modal, ModalKind::ShareOutfitResult);
         let mw = sc(if is_import || is_share { 460.0 } else { 390.0 }, s).min(pw - sc(32.0, s));
-        let mh = sc(if is_import { 276.0 } else if is_share { 256.0 } else { 188.0 }, s);
+        let mh = sc(if is_import { 320.0 } else if is_share { 280.0 } else { 216.0 }, s);
         let x = px + (pw - mw) / 2;
         let y = py + (ph - mh) / 2;
         fill_round(cv, x, y, mw, mh, sc(16.0, s) as f32, BG_PANEL);
@@ -1849,13 +1864,14 @@ impl BodySorStudio {
                     .map_or("Item".to_string(), |i| i.display_name());
                 let price = self.catalog.get(*id).map_or(0, |i| i.base_price);
                 (
-                    "Confirm Purchase".to_string(),
+                    "Confirm purchase".to_string(),
                     format!(
-                        "Buy '{name}' for ${price}? (Balance: ${})",
-                        self.state.wallet_balance
+                        "Buy '{name}' for ${}? (Balance: ${})",
+                        money(price),
+                        money(self.state.wallet_balance)
                     ),
                     false,
-                    "Confirm Buy",
+                    "Confirm buy",
                 )
             }
             ModalKind::ConfirmPurchaseOutfit(oid) => {
@@ -1865,13 +1881,14 @@ impl BodySorStudio {
                     .map_or("Outfit".to_string(), |o| o.name.clone());
                 let price = outfit_effective_price(&self.state, &self.catalog, oid);
                 (
-                    "Confirm Outfit Purchase".to_string(),
+                    "Confirm outfit purchase".to_string(),
                     format!(
-                        "Buy '{name}' for ${price}? (Balance: ${})",
-                        self.state.wallet_balance
+                        "Buy '{name}' for ${}? (Balance: ${})",
+                        money(price),
+                        money(self.state.wallet_balance)
                     ),
                     false,
-                    "Confirm Buy",
+                    "Confirm buy",
                 )
             }
             ModalKind::ConfirmBuyAll(scope) => {
@@ -1884,9 +1901,10 @@ impl BodySorStudio {
                 (
                     "Buy everything?".to_string(),
                     format!(
-                        "Unlock {} pieces {what} for ${cost}? Your balance is ${}. Nothing is worn until you choose it.",
+                        "Unlock {} pieces {what} for ${}? Your balance is ${}. Nothing is worn until you choose it.",
                         ids.len(),
-                        self.state.wallet_balance
+                        money(cost),
+                        money(self.state.wallet_balance)
                     ),
                     false,
                     "Buy all",
@@ -1899,31 +1917,31 @@ impl BodySorStudio {
                 "Save",
             ),
             ModalKind::RenameOutfit(_) => (
-                "Rename Custom Outfit".to_string(),
+                "Rename custom outfit".to_string(),
                 "Enter a new name:".to_string(),
                 true,
                 "Rename",
             ),
             ModalKind::SaveCharName => (
-                "Save Appearance Snapshot".to_string(),
+                "Save current look".to_string(),
                 "Enter a name for this saved look:".to_string(),
                 true,
                 "Save",
             ),
             ModalKind::AdminPinEntry => (
-                "Unlock Management".to_string(),
+                "Unlock management".to_string(),
                 "Enter your local Management PIN:".to_string(),
                 true,
                 "Unlock",
             ),
             ModalKind::AdminSetPin => (
-                "Set Management PIN".to_string(),
-                "Enter 4-16 chars (or leave blank for local toggle):".to_string(),
+                "Set management PIN".to_string(),
+                "Enter 4-16 characters, or leave blank to use no PIN:".to_string(),
                 true,
                 "Save PIN",
             ),
             ModalKind::AdminEditPrice(_) => (
-                "Edit Item Price".to_string(),
+                "Edit item price".to_string(),
                 "Enter new store price in dollars:".to_string(),
                 true,
                 "Update",
@@ -1940,7 +1958,7 @@ impl BodySorStudio {
                     "Creating a 12-character share code...".to_string()
                 } else if let Some((ref name, ref short, _, _)) = self.last_shared_code {
                     if !short.is_empty() {
-                        format!("Share code for \"{name}\" (copied to clipboard, valid 180 days):")
+                        format!("Share code for \"{name}\" (copied, valid 180 days):")
                     } else {
                         format!("Offline code for \"{name}\" (copied to clipboard):")
                     }
@@ -1954,7 +1972,7 @@ impl BodySorStudio {
         };
 
         let pad = sc(16.0, s);
-        cv.text(&fonts.heading, x + pad, y + sc(14.0, s), &title, TEXT_PRI);
+        draw_text_clipped(cv, &fonts.heading, x + pad, y + sc(32.0, s), mw - pad * 2, &title, TEXT_PRI);
         let desc_w = mw - pad * 2;
         let mut line = String::new();
         let mut lines: Vec<String> = Vec::new();
@@ -1971,11 +1989,11 @@ impl BodySorStudio {
             lines.push(line);
         }
         for (i, ln) in lines.iter().take(3).enumerate() {
-            cv.text(&fonts.small, x + pad, y + sc(42.0, s) + i as i32 * sc(18.0, s), ln, TEXT_SEC);
+            cv.text(&fonts.small, x + pad, y + sc(56.0, s) + i as i32 * sc(18.0, s), ln, TEXT_SEC);
         }
 
         if has_input {
-            let iy = y + sc(70.0, s);
+            let iy = y + sc(72.0, s) + (lines.len().saturating_sub(1).min(2) as i32) * sc(18.0, s);
             let ih = sc(32.0, s);
             let paste_w = if is_import { sc(68.0, s) } else { 0 };
             let iw = mw - pad * 2 - if is_import { paste_w + sc(8.0, s) } else { 0 };
@@ -2000,7 +2018,7 @@ impl BodySorStudio {
                 );
                 // Live decoded preview box (owned vs missing pieces before applying)
                 let box_y = iy + ih + sc(12.0, s);
-                let box_h = sc(86.0, s);
+                let box_h = sc(94.0, s);
                 fill_round(cv, x + pad, box_y, mw - pad * 2, box_h, sc(10.0, s) as f32, BG_SURFACE);
                 stroke_round(cv, x + pad, box_y, mw - pad * 2, box_h, sc(10.0, s) as f32, 1.0, HAIRLINE);
                 // Trigger non-blocking background lookup when a valid 12-char code is entered
@@ -2038,17 +2056,17 @@ impl BodySorStudio {
                         let missing_n = total.saturating_sub(owned_n);
                         let missing_cost: u64 = payload.items.iter().filter(|id| !self.state.owned_items.contains(id)).filter_map(|id| self.catalog.get(*id)).map(|i| u64::from(i.base_price)).sum();
                         let head = format!("{}  ·  {}", payload.name, payload.character.display_name());
-                        draw_text_clipped(cv, &fonts.heading, x + pad + sc(12.0, s), box_y + sc(12.0, s), mw - pad * 2 - sc(24.0, s), &head, TEXT_PRI);
+                        draw_text_clipped(cv, &fonts.heading, x + pad + sc(12.0, s), box_y + sc(24.0, s), mw - pad * 2 - sc(24.0, s), &head, TEXT_PRI);
                         let status = if missing_n == 0 {
                             format!("All {total} pieces owned — ready to preview or import.")
                         } else {
                             format!("{owned_n}/{total} pieces owned  ·  {missing_n} missing (${missing_cost})")
                         };
                         let col = if missing_n == 0 { GREEN } else { AMBER };
-                        draw_text_clipped(cv, &fonts.small, x + pad + sc(12.0, s), box_y + sc(38.0, s), mw - pad * 2 - sc(24.0, s), &status, col);
+                        draw_text_clipped(cv, &fonts.small, x + pad + sc(12.0, s), box_y + sc(46.0, s), mw - pad * 2 - sc(24.0, s), &status, col);
                         // mini_thumb_strip: show up to 6 piece thumbnails inside the import preview box
                         let mut mtx = x + pad + sc(12.0, s);
-                        let mty = box_y + sc(56.0, s);
+                        let mty = box_y + sc(58.0, s);
                         let msz = sc(24.0, s);
                         for &pid in payload.items.iter().take(6) {
                             if let Some(pitem) = self.catalog.get(pid).cloned() {
@@ -2067,33 +2085,33 @@ impl BodySorStudio {
                         } else {
                             "Paste a 12-character code or BSOR1- code to preview before importing.".to_string()
                         };
-                        draw_text_clipped(cv, &fonts.small, x + pad + sc(12.0, s), box_y + sc(34.0, s), mw - pad * 2 - sc(24.0, s), &msg, TEXT_SEC);
+                        draw_text_clipped(cv, &fonts.small, x + pad + sc(12.0, s), box_y + sc(46.0, s), mw - pad * 2 - sc(24.0, s), &msg, TEXT_SEC);
                     }
                     Err(msg) => {
-                        draw_text_clipped(cv, &fonts.small, x + pad + sc(12.0, s), box_y + sc(34.0, s), mw - pad * 2 - sc(24.0, s), &msg, AMBER);
+                        draw_text_clipped(cv, &fonts.small, x + pad + sc(12.0, s), box_y + sc(46.0, s), mw - pad * 2 - sc(24.0, s), &msg, AMBER);
                     }
                 }
             }
         }
 
         if is_share {
-            let box_y = y + sc(82.0, s);
+            let box_y = y + sc(100.0, s);
             let box_h = sc(104.0, s);
             fill_round(cv, x + pad, box_y, mw - pad * 2, box_h, sc(10.0, s) as f32, BG_SURFACE);
             stroke_round(cv, x + pad, box_y, mw - pad * 2, box_h, sc(10.0, s) as f32, 1.0, HAIRLINE);
             if self.share_publish_pending {
-                draw_text_clipped(cv, &fonts.heading, x + pad + sc(14.0, s), box_y + sc(22.0, s), mw - pad * 2 - sc(28.0, s), "Contacting share service...", TEXT_PRI);
-                draw_text_clipped(cv, &fonts.small, x + pad + sc(14.0, s), box_y + sc(52.0, s), mw - pad * 2 - sc(28.0, s), "Falls back automatically to an offline BSOR1- code if unreachable.", TEXT_MUTED);
+                draw_text_clipped(cv, &fonts.heading, x + pad + sc(14.0, s), box_y + sc(36.0, s), mw - pad * 2 - sc(28.0, s), "Contacting share service...", TEXT_PRI);
+                draw_text_clipped(cv, &fonts.small, x + pad + sc(14.0, s), box_y + sc(60.0, s), mw - pad * 2 - sc(28.0, s), "Falls back automatically to an offline BSOR1- code if unreachable.", TEXT_MUTED);
             } else if let Some((_, ref short, ref offline, ref err)) = self.last_shared_code {
                 if !short.is_empty() {
-                    draw_text_clipped(cv, &fonts.title, x + pad + sc(14.0, s), box_y + sc(16.0, s), mw - pad * 2 - sc(28.0, s), short, TEXT_PRI);
-                    draw_text_clipped(cv, &fonts.small, x + pad + sc(14.0, s), box_y + sc(52.0, s), mw - pad * 2 - sc(28.0, s), "Share this 12-character code with anyone using bodySOR.", GREEN);
-                    draw_text_clipped(cv, &fonts.small, x + pad + sc(14.0, s), box_y + sc(74.0, s), mw - pad * 2 - sc(28.0, s), &format!("Offline fallback ({} chars) also available below.", offline.len()), TEXT_MUTED);
+                    draw_text_clipped(cv, &fonts.title, x + pad + sc(14.0, s), box_y + sc(36.0, s), mw - pad * 2 - sc(28.0, s), short, TEXT_PRI);
+                    draw_text_clipped(cv, &fonts.small, x + pad + sc(14.0, s), box_y + sc(64.0, s), mw - pad * 2 - sc(28.0, s), "Share this 12-character code with anyone using bodySOR.", GREEN);
+                    draw_text_clipped(cv, &fonts.small, x + pad + sc(14.0, s), box_y + sc(86.0, s), mw - pad * 2 - sc(28.0, s), &format!("Offline fallback ({} characters) also available below.", offline.len()), TEXT_MUTED);
                 } else {
-                    draw_text_clipped(cv, &fonts.body, x + pad + sc(14.0, s), box_y + sc(18.0, s), mw - pad * 2 - sc(28.0, s), offline, TEXT_PRI);
+                    draw_text_clipped(cv, &fonts.body, x + pad + sc(14.0, s), box_y + sc(32.0, s), mw - pad * 2 - sc(28.0, s), offline, TEXT_PRI);
                     let note = err.as_deref().unwrap_or("Online share unavailable — offline code copied.");
-                    draw_text_clipped(cv, &fonts.small, x + pad + sc(14.0, s), box_y + sc(50.0, s), mw - pad * 2 - sc(28.0, s), note, AMBER);
-                    draw_text_clipped(cv, &fonts.small, x + pad + sc(14.0, s), box_y + sc(72.0, s), mw - pad * 2 - sc(28.0, s), "Anyone can paste this BSOR1- code in Import without an internet connection.", TEXT_MUTED);
+                    draw_text_clipped(cv, &fonts.small, x + pad + sc(14.0, s), box_y + sc(60.0, s), mw - pad * 2 - sc(28.0, s), note, AMBER);
+                    draw_text_clipped(cv, &fonts.small, x + pad + sc(14.0, s), box_y + sc(84.0, s), mw - pad * 2 - sc(28.0, s), "Anyone can paste this BSOR1- code in Import without an internet connection.", TEXT_MUTED);
                 }
             }
         }

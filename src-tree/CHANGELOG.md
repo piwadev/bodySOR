@@ -1,5 +1,19 @@
 # bodySOR Changelog
 
+## v0.08 - 2026-12-31
+
+### Changed
+- New sidebar: a separate panel with a glowing red edge, the bodySOR logo at the top, larger filled icons and bigger text. Hairstyles now has a scissors icon.
+- The active page is shown as a red highlight that slides smoothly between pages. Keyboard and controller focus has its own clear outline.
+- On small screens, the sidebar shrinks to icons only and shows a page name when you hover over or focus an icon.
+- The controller hints and notifications now stay in the main area, to the right of the sidebar.
+
+### Fixed
+- Cleaned up spacing, text alignment, button styles and capitalization across all pages and dialogs.
+- Management, Saved Looks and Body presets no longer show text too close to the top of their cards or rows.
+- Prices and your balance now use thousands separators, and all clothing bag actions remain available while previewing an outfit.
+- Mouse and wheel input now use the actual width of the menu at 1440p and 4K.
+
 ## v0.07 - 2026-12-31
 
 ### Added

@@ -206,6 +206,9 @@ pub struct StudioFonts {
     pub heading: Atlas,
     pub body: Atlas,
     pub small: Atlas,
+    pub nav: Atlas,
+    pub nav_bold: Atlas,
+    pub logo: Atlas,
     pub scale: f32,
 }
 
@@ -217,6 +220,9 @@ impl StudioFonts {
             heading: source.atlas(Face::Bold, px(16.0)),
             body: source.atlas(Face::Body, px(15.0)),
             small: source.atlas(Face::Body, px(13.0)),
+            nav: source.atlas(Face::Body, px(17.0)),
+            nav_bold: source.atlas(Face::Bold, px(17.0)),
+            logo: source.atlas(Face::Bold, px(44.0)),
             scale,
         }
     }
@@ -349,13 +355,36 @@ pub fn draw_text_clipped(
             break;
         }
     }
+    let trimmed = out.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '.' | ',' | '·' | '-')).len();
+    out.truncate(trimmed);
     out.push_str(ell);
     cv.text(atlas, x, y, &out, col);
 }
 
 #[inline]
 pub fn baseline_center(y: i32, h: i32, atlas: &Atlas) -> i32 {
-    y + (h + (atlas.height() * 2) / 3) / 2
+    let cap = atlas.glyph('H').map(|g| g.top).filter(|&v| v > 0).unwrap_or((atlas.height() * 2) / 3);
+    y + ((h + cap) as f32 / 2.0).round() as i32
+}
+
+/// Whole-dollar amount with thousands separators.
+pub fn money(value: impl std::fmt::Display) -> String {
+    let raw = value.to_string();
+    let (sign, digits) = match raw.strip_prefix('-') {
+        Some(d) => ("-", d),
+        None => ("", raw.as_str()),
+    };
+    if !digits.chars().all(|c| c.is_ascii_digit()) {
+        return raw;
+    }
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    format!("{sign}{out}")
 }
 
 pub fn draw_badge(
@@ -390,7 +419,7 @@ pub fn draw_button(
     hovered: bool,
     action: HitAction,
 ) {
-    let radius = (h as f32 * 0.28).clamp(6.0, 10.0);
+    let radius = (h as f32 * 0.25).round().max(4.0);
     if primary {
         fill_round(cv, x, y, w, h, radius, if hovered { RED_BRIGHT } else { RED });
     } else {
@@ -424,7 +453,7 @@ pub fn draw_quiet_button(
     action: HitAction,
 ) {
     if hovered {
-        fill_round(cv, x, y, w, h, (h as f32 * 0.28).clamp(6.0, 10.0), BG_HOVER);
+        fill_round(cv, x, y, w, h, (h as f32 * 0.25).round().max(4.0), BG_HOVER);
     }
     let tw = atlas.measure(label) as i32;
     let tx = x + ((w - tw) / 2).max(2);
@@ -449,135 +478,20 @@ pub fn draw_underline_tab(
 ) -> i32 {
     let w = atlas.measure(label) as i32 + sc(4.0, s);
     let col = if active || hovered { TEXT_PRI } else { TEXT_MUTED };
-    cv.text(atlas, x + sc(2.0, s), baseline_center(y, h, atlas), label, col);
+    // Tabs sit beside toolbar buttons; use the toolbar's baseline for both.
+    cv.text(atlas, x, baseline_center(y, h - sc(6.0, s), atlas), label, col);
     if active {
         let uy = y + h - sc(2.0, s);
-        fill_round(cv, x + sc(2.0, s), uy, w - sc(4.0, s), sc(2.0, s).max(2), 1.0, RED);
+        fill_round(cv, x, uy, w - sc(4.0, s), sc(2.0, s).max(2), 1.0, RED);
     }
     hits.push(HitBox { x0: x - sc(6.0, s), y0: y, x1: x + w + sc(6.0, s), y1: y + h, action });
     w
 }
 
 /// Consistent 1.4px line icons on a square grid, one per navigation tab.
+/// Consistent filled icons, shared by the sidebar and the rest of the menu.
 pub fn draw_tab_icon(cv: &mut Canvas, tab: MainTab, x: i32, y: i32, sz: i32, col: Colour) {
-    let s = sz as f32;
-    let (x, y) = (x as f32, y as f32);
-    let w = (s / 12.0).max(1.25);
-    let l = |cv: &mut Canvas, a: f32, b: f32, c: f32, d: f32| {
-        cv.stroke_line((x + a * s).round() as i32, (y + b * s).round() as i32, (x + c * s).round() as i32, (y + d * s).round() as i32, w, col);
-    };
-    let ring = |cv: &mut Canvas, cx: f32, cy: f32, r: f32| {
-        let rr = (r * s).round().max(2.0) as i32;
-        // stroke_circle centres on the integer point; offset by half a pixel for crispness.
-        cv.stroke_circle((x + cx * s).round() as i32, (y + cy * s).round() as i32, rr, w, col);
-    };
-    let rrect = |cv: &mut Canvas, a: f32, b: f32, c: f32, d: f32, r: f32| {
-        stroke_round(cv, (x + a * s).round() as i32, (y + b * s).round() as i32, ((c - a) * s).round() as i32, ((d - b) * s).round() as i32, r * s, w, col);
-    };
-    match tab {
-        MainTab::Overview => {
-            rrect(cv, 0.08, 0.08, 0.44, 0.44, 0.08);
-            rrect(cv, 0.56, 0.08, 0.92, 0.44, 0.08);
-            rrect(cv, 0.08, 0.56, 0.44, 0.92, 0.08);
-            rrect(cv, 0.56, 0.56, 0.92, 0.92, 0.08);
-        }
-        MainTab::Wardrobe => {
-            // Hanger
-            ring(cv, 0.5, 0.16, 0.09);
-            l(cv, 0.5, 0.25, 0.5, 0.36);
-            l(cv, 0.5, 0.36, 0.08, 0.66);
-            l(cv, 0.5, 0.36, 0.92, 0.66);
-            l(cv, 0.08, 0.66, 0.92, 0.66);
-        }
-        MainTab::Store => {
-            // Shopping bag
-            rrect(cv, 0.14, 0.32, 0.86, 0.92, 0.1);
-            cv.stroke_line((x + 0.34 * s).round() as i32, (y + 0.34 * s).round() as i32, (x + 0.34 * s).round() as i32, (y + 0.22 * s).round() as i32, w, col);
-            cv.stroke_line((x + 0.66 * s).round() as i32, (y + 0.34 * s).round() as i32, (x + 0.66 * s).round() as i32, (y + 0.22 * s).round() as i32, w, col);
-            ring(cv, 0.5, 0.22, 0.16);
-            // cover lower half of the handle ring
-            fill_rect(cv, (x + 0.3 * s) as i32, (y + 0.24 * s) as i32, (0.4 * s) as i32, (0.12 * s) as i32 + 1, BG_PANEL);
-        }
-        MainTab::Outfits => {
-            // T-shirt outline
-            l(cv, 0.36, 0.1, 0.12, 0.26);
-            l(cv, 0.12, 0.26, 0.24, 0.44);
-            l(cv, 0.24, 0.44, 0.28, 0.38);
-            l(cv, 0.28, 0.38, 0.28, 0.9);
-            l(cv, 0.28, 0.9, 0.72, 0.9);
-            l(cv, 0.72, 0.9, 0.72, 0.38);
-            l(cv, 0.72, 0.38, 0.76, 0.44);
-            l(cv, 0.76, 0.44, 0.88, 0.26);
-            l(cv, 0.88, 0.26, 0.64, 0.1);
-            l(cv, 0.64, 0.1, 0.58, 0.2);
-            l(cv, 0.58, 0.2, 0.42, 0.2);
-            l(cv, 0.42, 0.2, 0.36, 0.1);
-        }
-        MainTab::Body => {
-            // Figure
-            ring(cv, 0.5, 0.16, 0.11);
-            l(cv, 0.5, 0.3, 0.5, 0.62);
-            l(cv, 0.26, 0.42, 0.74, 0.42);
-            l(cv, 0.5, 0.62, 0.34, 0.92);
-            l(cv, 0.5, 0.62, 0.66, 0.92);
-        }
-        MainTab::Hairstyles => {
-            // Comb
-            rrect(cv, 0.1, 0.14, 0.9, 0.4, 0.08);
-            for k in 0..5 {
-                let tx = 0.2 + k as f32 * 0.15;
-                l(cv, tx, 0.4, tx, 0.86);
-            }
-        }
-        MainTab::Makeup => {
-            // Lipstick
-            rrect(cv, 0.32, 0.46, 0.68, 0.92, 0.06);
-            l(cv, 0.38, 0.46, 0.38, 0.22);
-            l(cv, 0.38, 0.22, 0.62, 0.1);
-            l(cv, 0.62, 0.1, 0.62, 0.46);
-            l(cv, 0.32, 0.6, 0.68, 0.6);
-        }
-        MainTab::FaceDetails => {
-            ring(cv, 0.5, 0.5, 0.4);
-            fill_circle(cv, x + 0.38 * s, y + 0.44 * s, w * 0.8, col);
-            fill_circle(cv, x + 0.62 * s, y + 0.44 * s, w * 0.8, col);
-            l(cv, 0.38, 0.66, 0.62, 0.66);
-        }
-        MainTab::Accessories => {
-            // Glasses
-            ring(cv, 0.27, 0.56, 0.18);
-            ring(cv, 0.73, 0.56, 0.18);
-            l(cv, 0.45, 0.52, 0.55, 0.52);
-            l(cv, 0.09, 0.5, 0.04, 0.36);
-            l(cv, 0.91, 0.5, 0.96, 0.36);
-        }
-        MainTab::SavedCharacters => {
-            // Bookmark
-            l(cv, 0.24, 0.08, 0.76, 0.08);
-            l(cv, 0.76, 0.08, 0.76, 0.92);
-            l(cv, 0.76, 0.92, 0.5, 0.72);
-            l(cv, 0.5, 0.72, 0.24, 0.92);
-            l(cv, 0.24, 0.92, 0.24, 0.08);
-        }
-        MainTab::Settings => {
-            ring(cv, 0.5, 0.5, 0.16);
-            ring(cv, 0.5, 0.5, 0.36);
-            for k in 0..8 {
-                let a = k as f32 * std::f32::consts::FRAC_PI_4;
-                let (c, sn) = (a.cos(), a.sin());
-                l(cv, 0.5 + c * 0.36, 0.5 + sn * 0.36, 0.5 + c * 0.48, 0.5 + sn * 0.48);
-            }
-        }
-        MainTab::Admin => {
-            // Sliders
-            for (k, kx) in [(0, 0.32f32), (1, 0.66), (2, 0.44)] {
-                let yy = 0.2 + k as f32 * 0.3;
-                l(cv, 0.08, yy, 0.92, yy);
-                fill_circle(cv, x + kx * s, y + yy * s, w * 1.7, col);
-                fill_circle(cv, x + kx * s, y + yy * s, w * 0.8, BG_PANEL);
-            }
-        }
-    }
+    super::sidebar::draw_shared_icon(cv, tab, x, y, sz, col);
 }
 
 /// Small line glyphs used by the camera bar and controls.

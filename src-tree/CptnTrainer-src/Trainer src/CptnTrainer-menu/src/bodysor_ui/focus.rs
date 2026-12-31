@@ -196,7 +196,11 @@ impl BodySorStudio {
             let fw = (hb.x1 - hb.x0).max(1);
             let fh = (hb.y1 - hb.y0).max(1);
             let rad = (fh as f32 * 0.28).clamp(4.0, 12.0);
-            stroke_round(cv, hb.x0, hb.y0, fw, fh, rad, 1.2, [242, 240, 236, 120]);
+            if matches!(hb.action, HitAction::SelectTab(_)) {
+                self.draw_sidebar_focus(cv, hb);
+            } else {
+                stroke_round(cv, hb.x0, hb.y0, fw, fh, rad, 1.2, [242, 240, 236, 120]);
+            }
             cv.clip_y = prev_clip;
         }
     }

@@ -80,10 +80,10 @@ impl BodySorStudio {
                 &fonts.body,
                 x + sc(16.0, s),
                 list_y + sc(22.0, s),
-                "No saved appearances yet for this character.",
+                "No saved looks for this character yet.",
                 TEXT_SEC,
             );
-            cv.text(&fonts.small, x + sc(16.0, s), list_y + sc(48.0, s), "Your active appearance is automatically saved and restored whenever you enter the game or switch characters.", TEXT_MUTED);
+            draw_text_clipped(cv, &fonts.small, x + sc(16.0, s), list_y + sc(48.0, s), w - sc(32.0, s), "Your current appearance is saved and restored automatically.", TEXT_MUTED);
             return;
         }
 
@@ -143,7 +143,7 @@ impl BodySorStudio {
                 cv,
                 &fonts.heading,
                 x + sc(14.0, s),
-                ry + sc(10.0, s),
+                ry + sc(26.0, s),
                 max_tw,
                 &snap.name,
                 TEXT_PRI,
@@ -156,7 +156,7 @@ impl BodySorStudio {
                 cv,
                 &fonts.small,
                 x + sc(14.0, s),
-                ry + sc(34.0, s),
+                ry + sc(46.0, s),
                 max_tw,
                 &sub,
                 TEXT_SEC,
@@ -187,7 +187,7 @@ impl BodySorStudio {
         let failed_n = self.state.failed_wardrobe_items.len();
         let pending_n = self.wardrobe_pending_count;
         let sync_desc = if !self.game_connected {
-            format!("Synced {synced_n} · Skipped {failed_n} · Connects when in-game (bodySOR wardrobe stays source of truth).")
+            format!("Synced {synced_n} · Skipped {failed_n} · Connects when you enter the game.")
         } else if !self.wardrobe_sync_supported {
             "Unavailable on this game build. Your bodySOR wardrobe still works normally.".to_string()
         } else {
@@ -269,7 +269,7 @@ impl BodySorStudio {
             ),
             (
                 "Save and backups",
-                "Every change is saved, with backups kept in case something goes wrong.".into(),
+                "Every change is saved automatically, with backups.".into(),
                 "Save now".into(),
                 false,
                 HitAction::ManualSave,
@@ -349,20 +349,20 @@ impl BodySorStudio {
         let has_pin = self.state.admin.pin.is_some();
         let status_txt = if unlocked {
             if has_pin {
-                "Management Unlocked (PIN Protected)"
+                "Management unlocked (PIN protected)"
             } else {
-                "Management Unlocked (Local Toggle)"
+                "Management unlocked"
             }
         } else if has_pin {
-            "Management Locked — Enter your PIN to unlock"
+            "Management locked — enter your PIN"
         } else {
-            "Management Locked — Click Unlock to manage catalog, player & limits"
+            "Management locked"
         };
         draw_text_clipped(
             cv,
             &fonts.heading,
             x + pad,
-            y + sc(16.0, s),
+            baseline_center(y, hdr_h, &fonts.heading),
             w - sc(250.0, s),
             status_txt,
             TEXT_PRI,
@@ -387,7 +387,7 @@ impl BodySorStudio {
             by,
             lock_w,
             bh,
-            if unlocked { "Lock Panel" } else { "Unlock" },
+            if unlocked { "Lock panel" } else { "Unlock" },
             !unlocked,
             mx >= lock_x && mx < lock_x + lock_w && my >= by && my < by + bh,
             lock_act,
@@ -417,11 +417,12 @@ impl BodySorStudio {
             cv.text(
                 &fonts.body,
                 x + pad,
-                info_y + sc(16.0, s),
+                info_y + sc(30.0, s),
                 "Local single-player management panel for bodySOR.",
                 TEXT_SEC,
             );
-            cv.text(&fonts.small, x + pad, info_y + sc(44.0, s), "Edit item prices & visibility, grant or revoke items, configure slider limits, and review the audit log.", TEXT_MUTED);
+            cv.text(&fonts.small, x + pad, info_y + sc(54.0, s), "Edit item prices and visibility, grant or revoke items,", TEXT_MUTED);
+            cv.text(&fonts.small, x + pad, info_y + sc(72.0, s), "configure slider limits, and review the audit log.", TEXT_MUTED);
             return;
         }
 
@@ -525,7 +526,7 @@ impl BodySorStudio {
                         cv,
                         &fonts.body,
                         x + pad,
-                        ry + sc(6.0, s),
+                        ry + sc(19.0, s),
                         max_tw,
                         &it.display_name(),
                         TEXT_PRI,
@@ -534,9 +535,9 @@ impl BodySorStudio {
                         cv,
                         &fonts.small,
                         x + pad,
-                        ry + sc(26.0, s),
+                        ry + sc(37.0, s),
                         max_tw,
-                        &format!("Price: ${}", it.base_price),
+                        &format!("Price: ${}", money(it.base_price)),
                         TEXT_MUTED,
                     );
                 }
@@ -551,9 +552,9 @@ impl BodySorStudio {
                 cv.text(
                     &fonts.heading,
                     x + pad,
-                    ry + sc(4.0, s),
+                    baseline_center(ry, bh, &fonts.heading),
                     &format!(
-                        "Active Character: {}",
+                        "Active character: {}",
                         self.state.active_character.display_name()
                     ),
                     TEXT_PRI,
@@ -568,8 +569,8 @@ impl BodySorStudio {
                     ry,
                     rst_w,
                     bh,
-                    "Reset Character",
-                    true,
+                    "Reset character",
+                    false,
                     mx >= rst_x && mx < rst_x + rst_w && my >= ry && my < ry + bh,
                     HitAction::AdminResetCharacter,
                 );
@@ -577,7 +578,7 @@ impl BodySorStudio {
                 cv.text(
                     &fonts.small,
                     x + pad,
-                    ry,
+                    ry + sc(12.0, s),
                     "Outfit sets",
                     TEXT_MUTED,
                 );
@@ -612,7 +613,7 @@ impl BodySorStudio {
                         cv,
                         &fonts.body,
                         x + pad,
-                        ry + sc(8.0, s),
+                        baseline_center(ry + sc(4.0, s), bh, &fonts.body),
                         w - sc(130.0, s),
                         &o.name,
                         TEXT_PRI,
@@ -640,16 +641,16 @@ impl BodySorStudio {
             AdminSubTab::Limits => {
                 let lim = self.state.admin.slider_limits.clone();
                 let rows = [
-                    ("Body Min %", lim.body_min_pct, 0u8),
-                    ("Body Max %", lim.body_max_pct, 1u8),
-                    ("Height Max %", lim.height_max_pct, 2u8),
-                    ("Face Min %", lim.face_min_pct, 3u8),
-                    ("Face Max %", lim.face_max_pct, 4u8),
+                    ("Body minimum (%)", lim.body_min_pct, 0u8),
+                    ("Body maximum (%)", lim.body_max_pct, 1u8),
+                    ("Height maximum (%)", lim.height_max_pct, 2u8),
+                    ("Face minimum (%)", lim.face_min_pct, 3u8),
+                    ("Face maximum (%)", lim.face_max_pct, 4u8),
                 ];
                 let row_h = sc(44.0, s);
                 let mut ry = body_y + sc(8.0, s);
                 for (lbl, val, field) in rows {
-                    cv.text(&fonts.body, x + pad, ry + sc(12.0, s), lbl, TEXT_PRI);
+                    cv.text(&fonts.body, x + pad, baseline_center(ry + sc(8.0, s), sc(28.0, s), &fonts.body), lbl, TEXT_PRI);
                     let bw = sc(38.0, s);
                     let bh = sc(28.0, s);
                     let by = ry + sc(8.0, s);
@@ -669,12 +670,13 @@ impl BodySorStudio {
                         mx >= minus_x && mx < minus_x + bw && my >= by && my < by + bh,
                         HitAction::AdminAdjustLimit { field, delta: -5.0 },
                     );
+                    let value_text = format!("{:.0}%", val);
                     cv.text(
-                        &fonts.heading,
-                        val_x + sc(8.0, s),
-                        ry + sc(12.0, s),
-                        &format!("{:.0}%", val),
-                        RED_BRIGHT,
+                        &fonts.body,
+                        val_x + (plus_x - val_x - fonts.body.measure(&value_text)) / 2,
+                        baseline_center(by, bh, &fonts.body),
+                        &value_text,
+                        TEXT_PRI,
                     );
                     draw_button(
                         cv,
@@ -727,7 +729,7 @@ impl BodySorStudio {
                             cv,
                             &fonts.small,
                             x + pad,
-                            ry + sc(4.0, s),
+                            baseline_center(ry, row_h, &fonts.small),
                             w - pad * 2,
                             &line,
                             TEXT_SEC,

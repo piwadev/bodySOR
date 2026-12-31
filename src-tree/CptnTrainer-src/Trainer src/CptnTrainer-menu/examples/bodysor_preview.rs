@@ -14,7 +14,7 @@ fn save_shot(studio: &mut BodySorStudio, w: u32, h: u32, fonts: &StudioFonts, pa
 }
 
 fn main() {
-    let out_dir = PathBuf::from(r"Z:\workspace\bodysor\preview\v0.07");
+    let out_dir = PathBuf::from(r"Z:\workspace\bodysor\preview\v0.08");
     let _ = std::fs::create_dir_all(&out_dir);
 
     let (w, h) = (1920u32, 1080u32);
@@ -477,6 +477,87 @@ fn main() {
         let _ = studio.paint(1920, 660, &fonts);
         println!("FOCUS_CHECK dropdown: {:?} offset {:.1}", studio.dropdown_focus, studio.category_scroll.current_px);
         studio.category_menu_open = false;
+    }
+
+
+    // Additional v0.08 states: sidebar hover/focus and collapsed layout, subpages, and every dialog.
+    {
+        use cptn_trainer_menu::bodysor_ui::{theme::AdminSubTab, HitAction, ModalKind};
+        studio.modal = ModalKind::None;
+        studio.category_menu_open = false;
+        studio.item_menu = None;
+        studio.controller_mode = false;
+        studio.keyboard_focus_visible = false;
+        studio.last_mouse = (-100, -100);
+        studio.state.active_character = CharacterId::Jason;
+        studio.tab = MainTab::Store;
+        studio.category_idx = 0;
+        studio.item_scroll.reset();
+        let _ = studio.paint(w, h, &fonts);
+        let find = |studio: &BodySorStudio, t: MainTab| studio.hits.iter().position(|h| h.action == HitAction::SelectTab(t)).unwrap();
+
+        let hi = find(&studio, MainTab::Hairstyles);
+        studio.last_mouse = ((studio.hits[hi].x0 + studio.hits[hi].x1) / 2, (studio.hits[hi].y0 + studio.hits[hi].y1) / 2);
+        studio.keyboard_focus_visible = true;
+        studio.focused_hit = Some(find(&studio, MainTab::Outfits));
+        save_shot(&mut studio, w, h, &fonts, &out_dir.join("28_sidebar_hover_focus.png"));
+
+        studio.keyboard_focus_visible = false;
+        studio.last_mouse = (-100, -100);
+        let small = StudioFonts::new(src.as_ref(), 0.75);
+        let _ = studio.paint(1024, 720, &small);
+        let hi = find(&studio, MainTab::Hairstyles);
+        studio.last_mouse = ((studio.hits[hi].x0 + studio.hits[hi].x1) / 2, (studio.hits[hi].y0 + studio.hits[hi].y1) / 2);
+        save_shot(&mut studio, 1024, 720, &small, &out_dir.join("29_sidebar_collapsed.png"));
+        studio.last_mouse = (-100, -100);
+
+        studio.tab = MainTab::Body;
+        studio.slider_subtab = SliderSubTab::Presets;
+        studio.slider_scroll.reset();
+        save_shot(&mut studio, w, h, &fonts, &out_dir.join("30_body_presets.png"));
+        studio.slider_subtab = SliderSubTab::Body;
+
+        studio.tab = MainTab::FaceDetails;
+        studio.face_subtab = FaceSubTab::FacialHair;
+        save_shot(&mut studio, w, h, &fonts, &out_dir.join("31_facial_hair.png"));
+        studio.face_subtab = FaceSubTab::Tattoos;
+        save_shot(&mut studio, w, h, &fonts, &out_dir.join("32_tattoos.png"));
+        studio.face_subtab = FaceSubTab::Morphs;
+
+        studio.tab = MainTab::Admin;
+        for (sub, name) in [
+            (AdminSubTab::Player, "33_management_player.png"),
+            (AdminSubTab::Limits, "34_management_limits.png"),
+            (AdminSubTab::AuditLog, "35_management_audit.png"),
+        ] {
+            studio.admin_subtab = sub;
+            studio.admin_scroll.reset();
+            save_shot(&mut studio, w, h, &fonts, &out_dir.join(name));
+        }
+        studio.admin_subtab = AdminSubTab::Items;
+
+        studio.tab = MainTab::Store;
+        let first = studio.filtered_items().first().copied().unwrap_or(1);
+        studio.item_menu = Some((first, 520, 330));
+        save_shot(&mut studio, w, h, &fonts, &out_dir.join("36_item_menu.png"));
+        studio.item_menu = None;
+
+        let modals = [
+            (ModalKind::ConfirmPurchaseItem(first), "37_modal_buy_item.png", ""),
+            (ModalKind::ConfirmPurchaseOutfit(String::new()), "38_modal_buy_outfit.png", ""),
+            (ModalKind::NewOutfitName, "39_modal_new_outfit.png", "Evening Streetwear"),
+            (ModalKind::RenameOutfit(String::new()), "40_modal_rename_outfit.png", "Beach day"),
+            (ModalKind::SaveCharName, "41_modal_save_look.png", "Night out"),
+            (ModalKind::AdminPinEntry, "42_modal_pin.png", "1234"),
+            (ModalKind::AdminSetPin, "43_modal_set_pin.png", "1234"),
+            (ModalKind::AdminEditPrice(first), "44_modal_price.png", "150"),
+        ];
+        for (m, name, text) in modals {
+            studio.modal = m;
+            studio.text_buf = text.to_string();
+            save_shot(&mut studio, w, h, &fonts, &out_dir.join(name));
+        }
+        studio.modal = ModalKind::None;
     }
 
     println!("Rendered previews!");

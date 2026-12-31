@@ -237,10 +237,10 @@ impl BodySorStudio {
         let mut bx = x + seg_w + sc(12.0, s);
         let tog_lbl = if self.outfit_stripped { "Re-dress" } else { "Undress" };
         let tog_w = fonts.small.measure(tog_lbl) as i32 + sc(28.0, s);
-        draw_quiet_button(cv, &mut self.hits, &fonts.small, bx, row_y, tog_w, row_h, tog_lbl, mx >= bx && mx < bx + tog_w && my >= row_y && my < row_y + row_h, TEXT_SEC, HitAction::ToggleOutfitStripped);
-        bx += tog_w + sc(4.0, s);
+        draw_button(cv, &mut self.hits, &fonts.small, bx, row_y, tog_w, row_h, tog_lbl, false, mx >= bx && mx < bx + tog_w && my >= row_y && my < row_y + row_h, HitAction::ToggleOutfitStripped);
+        bx += tog_w + sc(8.0, s);
         let sv_w = sc(104.0, s);
-        draw_quiet_button(cv, &mut self.hits, &fonts.small, bx, row_y, sv_w, row_h, "Save look", mx >= bx && mx < bx + sv_w && my >= row_y && my < row_y + row_h, TEXT_SEC, HitAction::SaveCharPrompt);
+        draw_button(cv, &mut self.hits, &fonts.small, bx, row_y, sv_w, row_h, "Save look", false, mx >= bx && mx < bx + sv_w && my >= row_y && my < row_y + row_h, HitAction::SaveCharPrompt);
 
         let mut cy = row_y + row_h + sc(32.0, s);
         cv.text(&fonts.small, x, cy, "Go to", TEXT_MUTED);
@@ -264,7 +264,7 @@ impl BodySorStudio {
             if i > 0 {
                 fill_rect(cv, x, ty, w, 1, HAIRLINE);
             }
-            draw_tab_icon(cv, *tab, x + sc(4.0, s), ty + (tile_h - sc(18.0, s)) / 2, sc(18.0, s), if hov { TEXT_PRI } else { TEXT_SEC });
+            draw_tab_icon(cv, *tab, x, ty + (tile_h - sc(20.0, s)) / 2, sc(20.0, s), if hov { TEXT_PRI } else { TEXT_SEC });
             cv.text(&fonts.body, x + sc(40.0, s), ty + sc(27.0, s), title, TEXT_PRI);
             cv.text(&fonts.small, x + sc(40.0, s), ty + sc(47.0, s), sub, TEXT_MUTED);
             draw_glyph(cv, Glyph::ChevronRight, (x + w - sc(14.0, s)) as f32, (ty + tile_h / 2) as f32, sc(12.0, s) as f32, if hov { TEXT_PRI } else { TEXT_MUTED });
@@ -324,11 +324,11 @@ impl BodySorStudio {
             cv.text(
                 &fonts.heading,
                 x + sc(16.0, s),
-                y + sc(18.0, s),
+                y + sc(32.0, s),
                 "Makeup is available for Lucia",
                 TEXT_PRI,
             );
-            cv.text(&fonts.body, x + sc(16.0, s), y + sc(46.0, s), "Makeup items belong to Lucia's character catalog. Switch to Lucia to browse and apply makeup.", TEXT_SEC);
+            cv.text(&fonts.body, x + sc(16.0, s), y + sc(54.0, s), "Switch to Lucia to browse and apply makeup.", TEXT_SEC);
             let bw = sc(150.0, s);
             let bh = sc(30.0, s);
             let bx = x + sc(16.0, s);
@@ -449,7 +449,7 @@ impl BodySorStudio {
         self.hits.push(HitBox { x0: field_x, y0: sel_y, x1: field_x + field_w, y1: sel_y + sel_h, action: HitAction::ToggleCategoryMenu });
         self.category_anchor = (field_x, sel_y + sel_h + sc(6.0, s), field_w);
 
-        let mut list_y = sel_y + sel_h + sc(8.0, s);
+        let mut list_y = sel_y + sel_h + sc(12.0, s);
         if self.tab != MainTab::Wardrobe {
             let bh = sc(28.0, s);
             let by = list_y;
@@ -462,18 +462,10 @@ impl BodySorStudio {
             for (idx_s, &(scope, lbl)) in scopes.iter().enumerate() {
                 let bw = fonts.small.measure(lbl) as i32 + sc(22.0, s);
                 let hov = mx >= bx && mx < bx + bw && my >= by && my < by + bh;
-                if idx_s == 0 {
-                    fill_round(cv, bx, by, bw, bh, bh as f32 / 2.0, if hov { RED_BRIGHT } else { [154, 24, 38, 235] });
-                    stroke_round(cv, bx, by, bw, bh, bh as f32 / 2.0, 1.0, [224, 46, 66, 170]);
-                    let tw = fonts.small.measure(lbl) as i32;
-                    cv.text(&fonts.small, bx + (bw - tw) / 2, baseline_center(by, bh, &fonts.small), lbl, TEXT_PRI);
-                    self.hits.push(HitBox { x0: bx, y0: by, x1: bx + bw, y1: by + bh, action: HitAction::BuyAllPrompt(scope) });
-                } else {
-                    draw_quiet_button(cv, &mut self.hits, &fonts.small, bx, by, bw, bh, lbl, hov, TEXT_SEC, HitAction::BuyAllPrompt(scope));
-                }
+                draw_button(cv, &mut self.hits, &fonts.small, bx, by, bw, bh, lbl, idx_s == 0, hov, HitAction::BuyAllPrompt(scope));
                 bx += bw + sc(6.0, s);
             }
-            list_y += bh + sc(6.0, s);
+            list_y += bh + sc(12.0, s);
         }
         let list_h = (y + h - list_y).max(sc(60.0, s));
 
@@ -574,7 +566,7 @@ impl BodySorStudio {
                 } else if self.state.settings.free_mode {
                     "Free".to_string()
                 } else {
-                    format!("${}", item.base_price)
+                    format!("${}", money(item.base_price))
                 };
                 let pcol = if equipped { TEXT_PRI } else { TEXT_SEC };
                 draw_text_right(cv, &fonts.body, price_right, baseline_center(ry, row_h, &fonts.body), &price, pcol);
@@ -599,7 +591,7 @@ impl BodySorStudio {
                 } else if equipped {
                     "Remove".to_string()
                 } else if buy {
-                    format!("Buy  ${}", item.base_price)
+                    format!("Buy ${}", money(item.base_price))
                 } else {
                     "Wear".to_string()
                 };
@@ -659,8 +651,8 @@ impl BodySorStudio {
         let available = (bottom_limit - ay - sc(12.0, s)).max(row_h * 2);
         let view_h = (rows as i32 * row_h).min(available);
         let menu_h = view_h + sc(12.0, s);
-        let menu_w = aw;
-        let mx0 = ax;
+        let menu_w = aw + sc(80.0, s);
+        let mx0 = ax - sc(40.0, s);
         let my0 = ay;
         for (k, a) in [(8.0, 30u8), (4.0, 40)] {
             let e = sc(k, s);
@@ -846,10 +838,25 @@ impl BodySorStudio {
                         &o.name,
                         TEXT_PRI,
                     );
+                    let owned_txt = format!("{owned_pieces} of {} pieces owned", o.items.len());
                     let sub = if o.description.is_empty() {
-                        format!("{owned_pieces} of {} pieces owned", o.items.len())
+                        owned_txt
                     } else {
-                        format!("{}   ·   {owned_pieces} of {} pieces owned", o.description, o.items.len())
+                        // Keep the ownership count visible even when the description is long.
+                        let suffix = format!("   ·   {owned_txt}");
+                        if fonts.small.measure(&format!("{}{suffix}", o.description)) <= max_tw {
+                            format!("{}{suffix}", o.description)
+                        } else {
+                            let mut short = String::new();
+                            for word in o.description.split_whitespace() {
+                                let trial = if short.is_empty() { word.to_string() } else { format!("{short} {word}") };
+                                if fonts.small.measure(&format!("{trial}...{suffix}")) > max_tw {
+                                    break;
+                                }
+                                short = trial;
+                            }
+                            format!("{}...{suffix}", short.trim_end_matches(|c: char| matches!(c, '.' | ',' | ' ')))
+                        }
                     };
                     draw_text_clipped(
                         cv,
@@ -864,9 +871,9 @@ impl BodySorStudio {
                     let lbl = if owned || eff_price == 0 {
                         "Wear".to_string()
                     } else if owned_pieces > 0 {
-                        format!("Buy  ${eff_price}")
+                        format!("Buy ${}", money(eff_price))
                     } else {
-                        format!("Buy ${eff_price}")
+                        format!("Buy ${}", money(eff_price))
                     };
                     let by = ry + (row_h - sc(30.0, s)) / 2;
                     let bh = sc(30.0, s);
@@ -992,7 +999,7 @@ impl BodySorStudio {
                         cv,
                         &fonts.small,
                         right_edge,
-                        ry + sc(30.0, s),
+                        ry + sc(31.0, s),
                         &meta_txt,
                         if is_prev { [235, 190, 120, 255] } else { TEXT_MUTED },
                     );
@@ -1036,8 +1043,12 @@ impl BodySorStudio {
                         ("Rename", HitAction::RenameCustomOutfitPrompt(o.id.clone())),
                         ("Delete", HitAction::DeleteCustomOutfit(o.id.clone())),
                     ];
+                    let text_total: i32 = actions.iter().map(|(lbl, _)| fonts.small.measure(lbl)).sum();
+                    let action_count = actions.len() as i32;
+                    let available = right_edge - ax - sc(2.0, s) * (action_count - 1);
+                    let action_pad = ((available - text_total) / action_count).clamp(sc(4.0, s), sc(16.0, s));
                     for (lbl, act) in actions.into_iter() {
-                        let bw = fonts.small.measure(lbl) as i32 + sc(16.0, s);
+                        let bw = fonts.small.measure(lbl) as i32 + action_pad;
                         if ax + bw > right_edge + sc(4.0, s) {
                             break;
                         }
