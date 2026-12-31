@@ -588,7 +588,22 @@ impl BodySorStudio {
             }
             HitAction::OpenImportOutfitModal => {
                 self.text_buf.clear();
+                self.share_lookup_code.clear();
+                self.share_lookup_pending = false;
+                self.share_lookup_result = None;
                 self.modal = ModalKind::ImportOutfitCode;
+            }
+            HitAction::CopyShortShareCode => {
+                if let Some((_, ref short, _, _)) = self.last_shared_code && !short.is_empty() {
+                    let _ = super::clipboard::copy_text(short);
+                    self.toast(format!("Copied {short} to clipboard."), false);
+                }
+            }
+            HitAction::CopyOfflineShareCode => {
+                if let Some((_, _, ref offline, _)) = self.last_shared_code && !offline.is_empty() {
+                    let _ = super::clipboard::copy_text(offline);
+                    self.toast("Copied offline BSOR1- code to clipboard.", false);
+                }
             }
             HitAction::PasteModalText => {
                 if let Some(clip) = super::clipboard::paste_text() {
@@ -598,8 +613,23 @@ impl BodySorStudio {
                 }
             }
             HitAction::PreviewImportedOutfit => {
-                let backend = bodysor_core::share::UnconfiguredBackend;
-                match bodysor_core::share::parse_any_code(&self.text_buf, &backend) {
+                let resolved: Result<bodysor_core::share::SharePayload, String> = {
+                    let trimmed = self.text_buf.trim();
+                    if trimmed.starts_with(bodysor_core::share::OFFLINE_PREFIX) || trimmed.starts_with("bsor1-") {
+                        bodysor_core::share::decode_offline_code(trimmed).map_err(|e| e.user_message())
+                    } else if let Some(norm) = bodysor_core::share::normalize_short_code(trimmed) {
+                        if let Some((ref c, ref r)) = self.share_lookup_result && c == &norm {
+                            r.clone()
+                        } else if self.share_lookup_pending {
+                            Err("Still looking up that code...".into())
+                        } else {
+                            Err("Wait for the code lookup to finish first.".into())
+                        }
+                    } else {
+                        Err("Paste a valid 12-character or BSOR1- code first.".into())
+                    }
+                };
+                match resolved {
                     Ok(payload) => {
                         let items = payload.items.clone();
                         let label = payload.name.clone();
@@ -610,7 +640,7 @@ impl BodySorStudio {
                         self.apply_preview_action(act);
                         self.toast(format!("Previewing \"{label}\" on your character."), false);
                     }
-                    Err(e) => self.toast(e.user_message(), true),
+                    Err(e) => self.toast(e, true),
                 }
             }
             HitAction::ShareCustomOutfit(cid) => {
@@ -621,13 +651,16 @@ impl BodySorStudio {
                         items: o.items.clone(),
                     };
                     match bodysor_core::share::encode_offline_code(&payload) {
-                        Ok(code) => {
-                            let copied = super::clipboard::copy_text(&code);
-                            if copied {
-                                self.toast(format!("Copied offline share code ({} chars) to clipboard.", code.len()), false);
+                        Ok(offline) => {
+                            let base_url = if self.state.settings.share_backend_url.trim().is_empty() {
+                                bodysor_core::share::DEFAULT_SHARE_BACKEND_URL.to_string()
                             } else {
-                                self.toast(format!("Share code: {code}"), false);
-                            }
+                                self.state.settings.share_backend_url.clone()
+                            };
+                            self.share_publish_pending = true;
+                            self.last_shared_code = Some((o.name.clone(), String::new(), offline.clone(), None));
+                            self.modal = ModalKind::ShareOutfitResult;
+                            super::share_http::publish_async(base_url, payload, offline);
                         }
                         Err(e) => self.toast(e.user_message(), true),
                     }
@@ -1383,9 +1416,25 @@ impl BodySorStudio {
                     self.toast("Enter a valid whole number price", true);
                 }
             }
+            ModalKind::ShareOutfitResult => {}
             ModalKind::ImportOutfitCode => {
-                let backend = bodysor_core::share::UnconfiguredBackend;
-                match bodysor_core::share::parse_any_code(&txt, &backend) {
+                let resolved: Result<bodysor_core::share::SharePayload, String> = {
+                    let trimmed = txt.trim();
+                    if trimmed.starts_with(bodysor_core::share::OFFLINE_PREFIX) || trimmed.starts_with("bsor1-") {
+                        bodysor_core::share::decode_offline_code(trimmed).map_err(|e| e.user_message())
+                    } else if let Some(norm) = bodysor_core::share::normalize_short_code(trimmed) {
+                        if let Some((ref c, ref r)) = self.share_lookup_result && c == &norm {
+                            r.clone()
+                        } else if self.share_lookup_pending {
+                            Err("Still looking up that 12-character code...".into())
+                        } else {
+                            Err("Wait for the code lookup to finish first.".into())
+                        }
+                    } else {
+                        Err("Enter a 12-character code or a BSOR1- offline code.".into())
+                    }
+                };
+                match resolved {
                     Ok(payload) => {
                         if self.state.active_profile().custom_outfits.len() >= 50 {
                             self.toast("Your clothing bag is full (50 outfits). Delete one first.", true);
@@ -1405,7 +1454,7 @@ impl BodySorStudio {
                     }
                     Err(e) => {
                         self.modal = ModalKind::ImportOutfitCode;
-                        self.toast(e.user_message(), true);
+                        self.toast(e, true);
                     }
                 }
             }

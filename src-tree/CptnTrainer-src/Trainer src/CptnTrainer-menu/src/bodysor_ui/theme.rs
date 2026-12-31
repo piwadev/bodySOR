@@ -75,6 +75,7 @@ pub enum ModalKind {
     AdminEditPrice(u32),
     ConfirmBuyAll(u8),
     ImportOutfitCode,
+    ShareOutfitResult,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +99,8 @@ pub enum HitAction {
     ShareCustomOutfit(String),
     PasteModalText,
     PreviewImportedOutfit,
+    CopyShortShareCode,
+    CopyOfflineShareCode,
     CloseCategoryMenu,
     StepCategory(i32),
     SelectCategory(usize),

@@ -318,7 +318,7 @@ pub fn deserialize_state(raw: &str, catalog: &mut Catalog) -> Result<BodySorStat
         if let Some(v) = set.get("preview_camera").and_then(Value::as_bool) { state.settings.preview_camera = v; }
         if let Some(v) = set.get("force_outfit").and_then(Value::as_bool) { state.settings.force_outfit = v; }
         if let Some(v) = set.get("dress_animation").and_then(Value::as_bool) { state.settings.dress_animation = v; }
-        if let Some(v) = set.get("share_backend_url").and_then(Value::as_str) { state.settings.share_backend_url = v.to_string(); }
+        if let Some(v) = set.get("share_backend_url").and_then(Value::as_str) { if !v.trim().is_empty() { state.settings.share_backend_url = v.to_string(); } }
     }
 
     let read_f32_map = |t: Option<&toml::map::Map<String, Value>>| -> BTreeMap<String, f32> {

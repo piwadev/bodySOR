@@ -168,7 +168,7 @@ impl Default for Settings {
             preview_camera: true,
             force_outfit: false,
             dress_animation: true,
-            share_backend_url: String::new(),
+            share_backend_url: crate::share::DEFAULT_SHARE_BACKEND_URL.to_string(),
             accent_red_intensity: 1.0,
         }
     }

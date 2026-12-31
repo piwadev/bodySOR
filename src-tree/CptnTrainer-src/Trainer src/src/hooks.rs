@@ -1260,7 +1260,7 @@ unsafe extern "system" fn xinput_detour(index: u32, state: *mut XINPUT_STATE) ->
     let result = real(index, state);
     if result == 0 && !state.is_null() {
         let buttons = (*state).Gamepad.wButtons;
-        if editor_owns_pad() || emote_owns_pad() {
+        if editor_owns_pad() || emote_owns_pad() || (cptn_trainer_menu::knobs::bodysor_open() && foreground_is_here()) {
             // The editor or emote wheel/locker owns the pad: keep camera
             // still too while picking slices or browsing the locker.
             PAD_HOLD.store(buttons, Ordering::Relaxed);

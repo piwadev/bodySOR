@@ -4,6 +4,8 @@ use crate::state::CharacterId;
 
 pub const OFFLINE_PREFIX: &str = "BSOR1-";
 pub const SHORT_CODE_LEN: usize = 12;
+pub const SHORT_CODE_ALPHABET: &str = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+pub const DEFAULT_SHARE_BACKEND_URL: &str = "https://bodysor-share.bodysor-piwadev.workers.dev";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharePayload {
@@ -64,7 +66,7 @@ pub fn normalize_short_code(input: &str) -> Option<String> {
         .filter(|c| !c.is_whitespace() && *c != '-')
         .map(|c| c.to_ascii_uppercase())
         .collect();
-    if cleaned.len() == SHORT_CODE_LEN && cleaned.chars().all(|c| c.is_ascii_alphanumeric()) {
+    if cleaned.len() == SHORT_CODE_LEN && cleaned.chars().all(|c| SHORT_CODE_ALPHABET.contains(c)) {
         Some(cleaned)
     } else {
         None
@@ -235,4 +237,121 @@ pub fn parse_any_code(input: &str, backend: &dyn ShareBackend) -> Result<SharePa
         return backend.resolve(&short);
     }
     Err(ShareError::InvalidFormat("expected a 12-character code or a BSOR1- code".into()))
+}
+
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Serializes an outfit payload to compact JSON for `POST /v1/share` (always <= 1 KB).
+pub fn payload_to_json(payload: &SharePayload) -> Result<String, ShareError> {
+    if payload.items.is_empty() {
+        return Err(ShareError::EmptyOutfit);
+    }
+    let char_key = payload.character.key();
+    let name_trimmed: String = payload.name.trim().chars().take(48).collect();
+    let name_final = if name_trimmed.is_empty() { "Shared Outfit".to_string() } else { name_trimmed };
+    let items_csv: String = payload
+        .items
+        .iter()
+        .take(64)
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let body = format!(
+        "{{\"character\":{},\"name\":{},\"items\":[{}]}}",
+        escape_json_str(&char_key),
+        escape_json_str(&name_final),
+        items_csv
+    );
+    if body.len() > 1024 {
+        return Err(ShareError::InvalidFormat("outfit payload exceeds 1 KB limit".into()));
+    }
+    Ok(body)
+}
+
+fn extract_json_string(raw: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let pos = raw.find(&needle)?;
+    let after_key = &raw[pos + needle.len()..];
+    let colon = after_key.find(':')?;
+    let rest = after_key[colon + 1..].trim_start();
+    if !rest.starts_with('"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut chars = rest[1..].chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => {
+                let esc = chars.next()?;
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    other => out.push(other),
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+/// Extracts the 12-character share code from a `POST /v1/share` JSON response.
+pub fn parse_publish_response(raw: &str) -> Result<String, ShareError> {
+    let code = extract_json_string(raw, "code")
+        .and_then(|c| normalize_short_code(&c))
+        .ok_or_else(|| ShareError::Network("unexpected share service response".into()))?;
+    Ok(code)
+}
+
+/// Parses an outfit payload from a `GET /v1/share/:code` JSON response.
+pub fn payload_from_json(raw: &str) -> Result<SharePayload, ShareError> {
+    let character_str = extract_json_string(raw, "character")
+        .ok_or_else(|| ShareError::InvalidFormat("missing character".into()))?;
+    let name = extract_json_string(raw, "name")
+        .unwrap_or_else(|| "Shared Outfit".into());
+    let needle = "\"items\"";
+    let pos = raw.find(needle)
+        .ok_or_else(|| ShareError::InvalidFormat("missing items".into()))?;
+    let after = &raw[pos + needle.len()..];
+    let lb = after.find('[').ok_or_else(|| ShareError::InvalidFormat("invalid items".into()))?;
+    let rb = after[lb + 1..].find(']').ok_or_else(|| ShareError::InvalidFormat("invalid items".into()))?;
+    let inner = &after[lb + 1..lb + 1 + rb];
+    let mut items = Vec::new();
+    for tok in inner.split(',') {
+        let t = tok.trim();
+        if t.is_empty() { continue; }
+        let v: u32 = t.parse().map_err(|_| ShareError::InvalidFormat("invalid item id".into()))?;
+        if v > 0 && items.len() < 64 {
+            items.push(v);
+        }
+    }
+    if items.is_empty() {
+        return Err(ShareError::EmptyOutfit);
+    }
+    Ok(SharePayload {
+        character: CharacterId::from_key(&character_str),
+        name,
+        items,
+    })
 }

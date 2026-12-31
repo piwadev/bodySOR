@@ -1,5 +1,16 @@
 # bodySOR Changelog
 
+## v0.05
+
+### Added
+- Online 12-character outfit share codes: sharing an outfit from your clothing bag now creates a short 12-character code (like KY9F-W2H7-EE58) and copies it straight to your clipboard. Codes stay active for 180 days and work between different players.
+- Automatic offline fallback: if you are offline or the share service is busy, bodySOR automatically falls back to a self-contained offline code that you can copy and paste anywhere. The Import screen accepts both 12-character codes and offline codes, with a live preview of owned and missing pieces before saving.
+- Instant controller mode: pressing any button or moving either stick immediately switches the studio into controller mode with a clear focus highlight and button hints along the bottom of the panel (A to select, B to go back, LB and RB for categories or tabs, left stick or D-pad to move, right stick for camera look, and triggers to zoom). Moving the mouse or pressing a key switches right back.
+- Full controller support across every page, slider, and dialog, including Xbox and PlayStation DualSense controllers with hot-plug support, clipboard paste (X) and live outfit preview (Y) inside the Import dialog.
+
+### Changed
+- Share code uploads and lookups run in the background with short timeouts so the menu stays smooth and never freezes.
+- While the studio is open, controller sticks, triggers, and buttons are kept from moving or acting in the game so navigating the menu never moves your character.
 ## v0.04
 
 ### Added

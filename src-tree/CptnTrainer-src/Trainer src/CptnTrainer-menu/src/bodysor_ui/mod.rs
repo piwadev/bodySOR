@@ -2,6 +2,7 @@
 
 pub mod actions;
 pub mod clipboard;
+pub mod share_http;
 pub mod focus;
 pub mod pages_catalog;
 pub mod pages_sliders;
@@ -97,6 +98,12 @@ pub struct BodySorStudio {
     pub wardrobe_pending_count: usize,
     pub wardrobe_last_status: String,
     pub wardrobe_initial_queued: bool,
+    pub share_lookup_code: String,
+    pub share_lookup_pending: bool,
+    pub share_lookup_result: Option<(String, Result<bodysor_core::share::SharePayload, String>)>,
+    pub share_publish_pending: bool,
+    /// (outfit_name, formatted_12char_code_or_empty, offline_bsor1_code, optional_error)
+    pub last_shared_code: Option<(String, String, String, Option<String>)>,
     pub startup_note: Option<String>,
     pub category_anchor: (i32, i32, i32),
     pub item_cursor: usize,
@@ -168,6 +175,8 @@ pub struct BodySorStudio {
     pub rmb_was_down: bool,
     pub rmb_last_pos: (i32, i32),
     pub keyboard_focus_visible: bool,
+    pub controller_mode: bool,
+    pub pad_stick_prev: u16,
     pub last_panel_x1: i32,
     pub open_key_was_down: bool,
     pub report_key_was_down: bool,
@@ -220,6 +229,11 @@ impl BodySorStudio {
             wardrobe_pending_count: 0,
             wardrobe_last_status: String::new(),
             wardrobe_initial_queued: false,
+            share_lookup_code: String::new(),
+            share_lookup_pending: false,
+            share_lookup_result: None,
+            share_publish_pending: false,
+            last_shared_code: None,
             startup_note: unclean,
             category_anchor: (0, 0, 0),
             item_cursor: 0,
@@ -284,6 +298,8 @@ impl BodySorStudio {
             rmb_was_down: false,
             rmb_last_pos: (0, 0),
             keyboard_focus_visible: false,
+            controller_mode: false,
+            pad_stick_prev: 0,
             last_panel_x1: 860,
             open_key_was_down: false,
             report_key_was_down: false,
@@ -408,6 +424,34 @@ impl BodySorStudio {
                 "The change took too long. Please wait a moment before trying again.",
                 true,
             );
+        }
+
+        for res in share_http::drain_results() {
+            match res {
+                share_http::ShareHttpResult::Published { outfit_name, short_code, offline_fallback } => {
+                    self.share_publish_pending = false;
+                    match short_code {
+                        Ok(code) => {
+                            let _ = clipboard::copy_text(&code);
+                            self.last_shared_code = Some((outfit_name, code.clone(), offline_fallback, None));
+                            self.toast(format!("Copied share code {code} to clipboard."), false);
+                        }
+                        Err(why) => {
+                            let _ = clipboard::copy_text(&offline_fallback);
+                            self.last_shared_code = Some((outfit_name, String::new(), offline_fallback, Some(why)));
+                            self.toast("Online share unavailable — copied offline code instead.", false);
+                        }
+                    }
+                    self.version = self.version.wrapping_add(1);
+                }
+                share_http::ShareHttpResult::Resolved { code, outcome } => {
+                    if self.share_lookup_code == code {
+                        self.share_lookup_pending = false;
+                        self.share_lookup_result = Some((code, outcome));
+                        self.version = self.version.wrapping_add(1);
+                    }
+                }
+            }
         }
 
         if crate::debug_report::take_save_request() {
@@ -650,6 +694,7 @@ impl BodySorStudio {
                 self.last_mouse = (mx, my);
                 if self.keyboard_focus_visible {
                     self.keyboard_focus_visible = false;
+            self.controller_mode = false;
                     self.version = self.version.wrapping_add(1);
                 }
                 if self.dragging_slider.is_some() {
@@ -737,6 +782,24 @@ impl BodySorStudio {
         knobs::set_typing(typing_active);
 
         if typing_active {
+            if typing_modal && (pad_edge & 0x4000) != 0 {
+                // Pad X: Paste from clipboard into text modal
+                self.controller_mode = true;
+                self.keyboard_focus_visible = true;
+                self.execute_hit(HitAction::PasteModalText);
+                self.version = self.version.wrapping_add(1);
+                self.snapshot_keys();
+                return;
+            }
+            if matches!(self.modal, ModalKind::ImportOutfitCode) && (pad_edge & 0x8000) != 0 {
+                // Pad Y: Preview imported outfit on character
+                self.controller_mode = true;
+                self.keyboard_focus_visible = true;
+                self.execute_hit(HitAction::PreviewImportedOutfit);
+                self.version = self.version.wrapping_add(1);
+                self.snapshot_keys();
+                return;
+            }
             if (pad_edge & (0x2000 | 0x1000)) != 0 {
                 let cancel = (pad_edge & 0x2000) != 0;
                 if typing_modal {
@@ -864,13 +927,55 @@ impl BodySorStudio {
             return;
         }
 
-        // Point #5: Full Keyboard & Controller navigation over every page, slider, tab, camera & modal!
-        // Held D-pad directions repeat with the same timing as keyboard navigation.
-        let dpad = pad_bits & 0x000F;
-        let mut pad_nav = pad_edge;
-        if (pad_edge & 0x000F) != 0 {
-            let pressed = pad_edge & 0x000F;
-            self.pad_repeat = pressed & pressed.wrapping_neg();
+        // Point #5: Full Keyboard & Controller navigation (XInput + Windows.Gaming.Input / DualSense).
+        // Read sticks & triggers across both XInput and WGI/DualSense.
+        let sticks = pads.sticks();
+        let mut stick_dir: u16 = 0;
+        let mut stick_any = false;
+        if let Some((lx, ly, rx, ry, lt, rt)) = sticks {
+            if lx.abs() > 0.25 || ly.abs() > 0.25 || rx.abs() > 0.25 || ry.abs() > 0.25 || lt > 0.15 || rt > 0.15 {
+                stick_any = true;
+            }
+            if ly > 0.45 { stick_dir |= 0x0001; }
+            else if ly < -0.45 { stick_dir |= 0x0002; }
+            if lx < -0.45 { stick_dir |= 0x0004; }
+            else if lx > 0.45 { stick_dir |= 0x0008; }
+            // Right-stick camera orbit
+            if rx.abs() > 0.08 || ry.abs() > 0.08 {
+                self.cam_yaw = (self.cam_yaw + rx * 2.8) % 360.0;
+                self.cam_pitch = (self.cam_pitch + ry * 1.6).clamp(-35.0, 35.0);
+                self.push_camera();
+            }
+            // LT / RT smooth camera zoom
+            if rt > 0.20 {
+                self.cam_zoom = (self.cam_zoom + rt * 0.025).clamp(0.45, 2.5);
+                self.push_camera();
+            } else if lt > 0.20 {
+                self.cam_zoom = (self.cam_zoom - lt * 0.025).clamp(0.45, 2.5);
+                self.push_camera();
+            }
+        }
+        let stick_edge = stick_dir & !self.pad_stick_prev;
+        self.pad_stick_prev = stick_dir;
+
+        // Instant controller mode detection on ANY button or stick/trigger movement.
+        if pad_bits != 0 || stick_any {
+            if !self.controller_mode || !self.keyboard_focus_visible {
+                self.controller_mode = true;
+                self.keyboard_focus_visible = true;
+                if self.focused_hit.is_none() {
+                    self.focused_hit = self.default_content_focus();
+                }
+                self.version = self.version.wrapping_add(1);
+            }
+        }
+
+        // Held D-pad or Left Stick directions repeat with the same timing as keyboard navigation.
+        let dpad = (pad_bits & 0x000F) | stick_dir;
+        let dir_edge = (pad_edge & 0x000F) | stick_edge;
+        let mut pad_nav = pad_edge | stick_edge;
+        if dir_edge != 0 {
+            self.pad_repeat = dir_edge & dir_edge.wrapping_neg();
             self.pad_repeat_at = now + Duration::from_millis(REPEAT_INITIAL_MS);
         } else if self.pad_repeat != 0 {
             if dpad & self.pad_repeat == 0 {
@@ -882,23 +987,31 @@ impl BodySorStudio {
         }
 
         let key_edge = |vk: u8, prev: &[bool; 256]| crate::poll::down(vk) && !prev[vk as usize];
-
-        // Right-stick camera look on controller (free while D-pad / buttons drive the menu).
-        if let Some((_lx, _ly, rx, ry, _lt, _rt)) = pads.sticks_fast()
-            && (rx.abs() > 0.01 || ry.abs() > 0.01)
-        {
-            self.cam_yaw = (self.cam_yaw + rx * 2.8) % 360.0;
-            self.cam_pitch = (self.cam_pitch + ry * 1.6).clamp(-35.0, 35.0);
-            self.push_camera();
-        }
-        if pad_edge != 0
-            || key_edge(0x25, &self.keys_prev)
+        let any_kb_nav = key_edge(0x25, &self.keys_prev)
             || key_edge(0x26, &self.keys_prev)
             || key_edge(0x27, &self.keys_prev)
             || key_edge(0x28, &self.keys_prev)
             || key_edge(0x09, &self.keys_prev)
-        {
+            || key_edge(0x0D, &self.keys_prev)
+            || key_edge(0x1B, &self.keys_prev)
+            || key_edge(0x51, &self.keys_prev)
+            || key_edge(0x45, &self.keys_prev);
+        if any_kb_nav {
+            self.controller_mode = false;
             self.keyboard_focus_visible = true;
+        }
+
+        // ShareOutfitResult modal controller shortcuts: X = copy 12-char, Y = copy offline
+        if matches!(self.modal, ModalKind::ShareOutfitResult) {
+            if (pad_edge & 0x4000) != 0 {
+                self.execute_hit(HitAction::CopyShortShareCode);
+                self.snapshot_keys();
+                return;
+            } else if (pad_edge & 0x8000) != 0 {
+                self.execute_hit(HitAction::CopyOfflineShareCode);
+                self.snapshot_keys();
+                return;
+            }
         }
         // Esc / Backspace / Pad B: close modal or close menu
         if key_edge(0x1B, &self.keys_prev)
@@ -941,8 +1054,18 @@ impl BodySorStudio {
 
         // Tab switching: Q / E or Pad LB / RB (when no modal is open)
         if self.modal == ModalKind::None {
-            let prev_tab = key_edge(0x51, &self.keys_prev) || (pad_edge & 0x0100) != 0; // Q / LB
-            let next_tab = key_edge(0x45, &self.keys_prev) || (pad_edge & 0x0200) != 0; // E / RB
+            let has_cats = matches!(
+                self.tab,
+                MainTab::Wardrobe | MainTab::Store | MainTab::Hairstyles | MainTab::Makeup | MainTab::Accessories
+            );
+            if has_cats && ((pad_edge & 0x0100) != 0 || (pad_edge & 0x0200) != 0) {
+                let dir = if (pad_edge & 0x0100) != 0 { -1 } else { 1 };
+                self.execute_hit(HitAction::StepCategory(dir));
+                self.snapshot_keys();
+                return;
+            }
+            let prev_tab = key_edge(0x51, &self.keys_prev) || (!has_cats && (pad_edge & 0x0100) != 0); // Q / LB
+            let next_tab = key_edge(0x45, &self.keys_prev) || (!has_cats && (pad_edge & 0x0200) != 0); // E / RB
             if prev_tab {
                 let pos = MainTab::ALL
                     .iter()
@@ -1252,6 +1375,56 @@ impl BodySorStudio {
         }
 
 
+        // Controller button hints bar (shown immediately when controller input is active)
+        if self.controller_mode {
+            let bar_h = sc(30.0, s);
+            let bar_y = py + panel_h - bar_h - sc(10.0, s);
+            let bar_x = px + sc(14.0, s);
+            let bar_w = panel_w - sc(28.0, s);
+            fill_round(&mut cv, bar_x, bar_y, bar_w, bar_h, sc(10.0, s) as f32, BG_SURFACE);
+            stroke_round(&mut cv, bar_x, bar_y, bar_w, bar_h, sc(10.0, s) as f32, 1.0, HAIRLINE);
+            let has_cats = matches!(
+                self.tab,
+                MainTab::Wardrobe | MainTab::Store | MainTab::Hairstyles | MainTab::Makeup | MainTab::Accessories
+            );
+            let on_slider = self.focused_hit.and_then(|fi| self.hits.get(fi)).is_some_and(|h| matches!(h.action, HitAction::DragSlider { .. }));
+            let hints: Vec<(&str, &str)> = match self.modal {
+                ModalKind::ImportOutfitCode => vec![
+                    ("A", "Import"), ("B", "Cancel"), ("X", "Paste"), ("Y", "Preview"),
+                ],
+                ModalKind::ShareOutfitResult => vec![
+                    ("X", "Copy 12-char"), ("Y", "Copy offline"), ("A", "Done"), ("B", "Close"),
+                ],
+                ModalKind::None if on_slider => vec![
+                    ("LS / D-Pad", "Adjust"), ("B", "Close"), ("RS", "Camera"), ("LT/RT", "Zoom"),
+                ],
+                ModalKind::None if has_cats => vec![
+                    ("A", "Select"), ("B", "Back"), ("LB/RB", "Category"), ("LS", "Move"), ("RS", "Camera"), ("LT/RT", "Zoom"),
+                ],
+                ModalKind::None => vec![
+                    ("A", "Select"), ("B", "Back"), ("LB/RB", "Tab"), ("LS", "Move"), ("RS", "Camera"), ("LT/RT", "Zoom"),
+                ],
+                _ => vec![
+                    ("A", "Confirm"), ("B", "Cancel"), ("X", "Paste"),
+                ],
+            };
+            let mut hx = bar_x + sc(10.0, s);
+            let badge_h = sc(18.0, s);
+            let badge_y = bar_y + (bar_h - badge_h) / 2;
+            for (key_lbl, desc_lbl) in hints {
+                let kw = fonts.small.measure(key_lbl) as i32 + sc(12.0, s);
+                let dw = fonts.small.measure(desc_lbl) as i32;
+                if hx + kw + sc(6.0, s) + dw > bar_x + bar_w - sc(8.0, s) {
+                    break;
+                }
+                fill_round(&mut cv, hx, badge_y, kw, badge_h, sc(5.0, s) as f32, BG_ELEVATED);
+                stroke_round(&mut cv, hx, badge_y, kw, badge_h, sc(5.0, s) as f32, 1.0, [255, 255, 255, 36]);
+                cv.text(&fonts.small, hx + sc(6.0, s), baseline_center(badge_y, badge_h, &fonts.small), key_lbl, TEXT_PRI);
+                hx += kw + sc(5.0, s);
+                cv.text(&fonts.small, hx, baseline_center(bar_y, bar_h, &fonts.small), desc_lbl, TEXT_SEC);
+                hx += dw + sc(14.0, s);
+            }
+        }
         // Toast banner
         if let Some((ref msg, is_err, _)) = self.toast {
             let tw = (fonts.body.measure(msg) as i32 + sc(28.0, s)).min(panel_w - sc(40.0, s));
@@ -1329,8 +1502,9 @@ impl BodySorStudio {
         let my = self.last_mouse.1;
         fill_rect(cv, px, py, pw, ph, MODAL_SCRIM);
         let is_import = matches!(self.modal, ModalKind::ImportOutfitCode);
-        let mw = sc(if is_import { 460.0 } else { 390.0 }, s).min(pw - sc(32.0, s));
-        let mh = sc(if is_import { 276.0 } else { 188.0 }, s);
+        let is_share = matches!(self.modal, ModalKind::ShareOutfitResult);
+        let mw = sc(if is_import || is_share { 460.0 } else { 390.0 }, s).min(pw - sc(32.0, s));
+        let mh = sc(if is_import { 276.0 } else if is_share { 256.0 } else { 188.0 }, s);
         let x = px + (pw - mw) / 2;
         let y = py + (ph - mh) / 2;
         fill_round(cv, x, y, mw, mh, sc(16.0, s) as f32, BG_PANEL);
@@ -1425,9 +1599,25 @@ impl BodySorStudio {
             ),
             ModalKind::ImportOutfitCode => (
                 "Import outfit code".to_string(),
-                "Paste a BSOR1- offline code or a 12-character share code:".to_string(),
+                "Paste a 12-character share code or a BSOR1- offline code:".to_string(),
                 true,
                 "Import",
+            ),
+            ModalKind::ShareOutfitResult => (
+                "Share outfit code".to_string(),
+                if self.share_publish_pending {
+                    "Creating a 12-character share code...".to_string()
+                } else if let Some((ref name, ref short, _, _)) = self.last_shared_code {
+                    if !short.is_empty() {
+                        format!("Share code for \"{name}\" (copied to clipboard, valid 180 days):")
+                    } else {
+                        format!("Offline code for \"{name}\" (copied to clipboard):")
+                    }
+                } else {
+                    "Outfit share code:".to_string()
+                },
+                false,
+                "Done",
             ),
             ModalKind::None => return,
         };
@@ -1482,9 +1672,36 @@ impl BodySorStudio {
                 let box_h = sc(86.0, s);
                 fill_round(cv, x + pad, box_y, mw - pad * 2, box_h, sc(10.0, s) as f32, BG_SURFACE);
                 stroke_round(cv, x + pad, box_y, mw - pad * 2, box_h, sc(10.0, s) as f32, 1.0, HAIRLINE);
-                let backend = bodysor_core::share::UnconfiguredBackend;
-                match bodysor_core::share::parse_any_code(&self.text_buf, &backend) {
-                    Ok(payload) => {
+                // Trigger non-blocking background lookup when a valid 12-char code is entered
+                let trimmed = self.text_buf.trim().to_string();
+                let resolved_payload: Result<Option<bodysor_core::share::SharePayload>, String> = if trimmed.is_empty() {
+                    Ok(None)
+                } else if trimmed.starts_with(bodysor_core::share::OFFLINE_PREFIX) || trimmed.starts_with("bsor1-") {
+                    bodysor_core::share::decode_offline_code(&trimmed).map(Some).map_err(|e| e.user_message())
+                } else if let Some(norm) = bodysor_core::share::normalize_short_code(&trimmed) {
+                    if self.share_lookup_code != norm {
+                        self.share_lookup_code = norm.clone();
+                        self.share_lookup_pending = true;
+                        self.share_lookup_result = None;
+                        let url = if self.state.settings.share_backend_url.trim().is_empty() {
+                            bodysor_core::share::DEFAULT_SHARE_BACKEND_URL.to_string()
+                        } else {
+                            self.state.settings.share_backend_url.clone()
+                        };
+                        share_http::resolve_async(url, norm);
+                    }
+                    if self.share_lookup_pending {
+                        Ok(None)
+                    } else if let Some((ref c, ref r)) = self.share_lookup_result && c == &self.share_lookup_code {
+                        r.clone().map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                } else {
+                    Err("Enter a 12-character code (XXXX-XXXX-XXXX) or a BSOR1- offline code.".to_string())
+                };
+                match resolved_payload {
+                    Ok(Some(payload)) => {
                         let total = payload.items.len();
                         let owned_n = payload.items.iter().filter(|id| self.state.owned_items.contains(id)).count();
                         let missing_n = total.saturating_sub(owned_n);
@@ -1500,23 +1717,65 @@ impl BodySorStudio {
                         draw_text_clipped(cv, &fonts.small, x + pad + sc(12.0, s), box_y + sc(38.0, s), mw - pad * 2 - sc(24.0, s), &status, col);
                         draw_text_clipped(cv, &fonts.small, x + pad + sc(12.0, s), box_y + sc(58.0, s), mw - pad * 2 - sc(24.0, s), "Preview tries the outfit live on your character before saving.", TEXT_MUTED);
                     }
-                    Err(err) => {
-                        let msg = if self.text_buf.trim().is_empty() {
-                            "Paste an outfit code to preview its name, character, and owned pieces.".to_string()
+                    Ok(None) => {
+                        let msg = if self.share_lookup_pending {
+                            format!("Looking up {}...", bodysor_core::share::format_short_code(&self.share_lookup_code))
                         } else {
-                            err.user_message()
+                            "Paste a 12-character code or BSOR1- code to preview before importing.".to_string()
                         };
                         draw_text_clipped(cv, &fonts.small, x + pad + sc(12.0, s), box_y + sc(34.0, s), mw - pad * 2 - sc(24.0, s), &msg, TEXT_SEC);
+                    }
+                    Err(msg) => {
+                        draw_text_clipped(cv, &fonts.small, x + pad + sc(12.0, s), box_y + sc(34.0, s), mw - pad * 2 - sc(24.0, s), &msg, AMBER);
                     }
                 }
             }
         }
 
+        if is_share {
+            let box_y = y + sc(82.0, s);
+            let box_h = sc(104.0, s);
+            fill_round(cv, x + pad, box_y, mw - pad * 2, box_h, sc(10.0, s) as f32, BG_SURFACE);
+            stroke_round(cv, x + pad, box_y, mw - pad * 2, box_h, sc(10.0, s) as f32, 1.0, HAIRLINE);
+            if self.share_publish_pending {
+                draw_text_clipped(cv, &fonts.heading, x + pad + sc(14.0, s), box_y + sc(22.0, s), mw - pad * 2 - sc(28.0, s), "Contacting share service...", TEXT_PRI);
+                draw_text_clipped(cv, &fonts.small, x + pad + sc(14.0, s), box_y + sc(52.0, s), mw - pad * 2 - sc(28.0, s), "Falls back automatically to an offline BSOR1- code if unreachable.", TEXT_MUTED);
+            } else if let Some((_, ref short, ref offline, ref err)) = self.last_shared_code {
+                if !short.is_empty() {
+                    draw_text_clipped(cv, &fonts.title, x + pad + sc(14.0, s), box_y + sc(16.0, s), mw - pad * 2 - sc(28.0, s), short, TEXT_PRI);
+                    draw_text_clipped(cv, &fonts.small, x + pad + sc(14.0, s), box_y + sc(52.0, s), mw - pad * 2 - sc(28.0, s), "Share this 12-character code with anyone using bodySOR.", GREEN);
+                    draw_text_clipped(cv, &fonts.small, x + pad + sc(14.0, s), box_y + sc(74.0, s), mw - pad * 2 - sc(28.0, s), &format!("Offline fallback ({} chars) also available below.", offline.len()), TEXT_MUTED);
+                } else {
+                    draw_text_clipped(cv, &fonts.body, x + pad + sc(14.0, s), box_y + sc(18.0, s), mw - pad * 2 - sc(28.0, s), offline, TEXT_PRI);
+                    let note = err.as_deref().unwrap_or("Online share unavailable — offline code copied.");
+                    draw_text_clipped(cv, &fonts.small, x + pad + sc(14.0, s), box_y + sc(50.0, s), mw - pad * 2 - sc(28.0, s), note, AMBER);
+                    draw_text_clipped(cv, &fonts.small, x + pad + sc(14.0, s), box_y + sc(72.0, s), mw - pad * 2 - sc(28.0, s), "Anyone can paste this BSOR1- code in Import without an internet connection.", TEXT_MUTED);
+                }
+            }
+        }
         let bw = sc(110.0, s);
         let bh = sc(30.0, s);
         let by = y + mh - pad - bh;
         let cx = x + mw - pad - bw;
         let cancel_x = cx - bw - sc(8.0, s);
+        if is_share {
+            let mut sx = x + pad;
+            if let Some((_, ref short, _, _)) = self.last_shared_code && !short.is_empty() {
+                let cw = sc(104.0, s);
+                draw_quiet_button(
+                    cv, &mut self.hits, &fonts.small, sx, by, cw, bh, "Copy 12-char",
+                    mx >= sx && mx < sx + cw && my >= by && my < by + bh,
+                    TEXT_PRI, HitAction::CopyShortShareCode,
+                );
+                sx += cw + sc(8.0, s);
+            }
+            let ow = sc(108.0, s);
+            draw_quiet_button(
+                cv, &mut self.hits, &fonts.small, sx, by, ow, bh, "Copy offline",
+                mx >= sx && mx < sx + ow && my >= by && my < by + bh,
+                TEXT_SEC, HitAction::CopyOfflineShareCode,
+            );
+        }
         if is_import {
             let pv_w = sc(96.0, s);
             let pv_x = x + pad;
@@ -1527,19 +1786,21 @@ impl BodySorStudio {
                 TEXT_PRI, HitAction::PreviewImportedOutfit,
             );
         }
-        draw_button(
-            cv,
-            &mut self.hits,
-            &fonts.small,
-            cancel_x,
-            by,
-            bw,
-            bh,
-            "Cancel",
-            false,
-            mx >= cancel_x && mx < cancel_x + bw && my >= by && my < by + bh,
-            HitAction::CloseModal,
-        );
+        if !is_share {
+            draw_button(
+                cv,
+                &mut self.hits,
+                &fonts.small,
+                cancel_x,
+                by,
+                bw,
+                bh,
+                "Cancel",
+                false,
+                mx >= cancel_x && mx < cancel_x + bw && my >= by && my < by + bh,
+                HitAction::CloseModal,
+            );
+        }
         draw_button(
             cv,
             &mut self.hits,

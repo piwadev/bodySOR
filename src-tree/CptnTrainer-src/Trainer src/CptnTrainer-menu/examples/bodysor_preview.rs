@@ -14,7 +14,7 @@ fn save_shot(studio: &mut BodySorStudio, w: u32, h: u32, fonts: &StudioFonts, pa
 }
 
 fn main() {
-    let out_dir = PathBuf::from(r"Z:\workspace\bodysor\preview\v0.04");
+    let out_dir = PathBuf::from(r"Z:\workspace\bodysor\preview\v0.05");
     let _ = std::fs::create_dir_all(&out_dir);
 
     let (w, h) = (1920u32, 1080u32);
@@ -212,8 +212,31 @@ fn main() {
     studio.state.active_character = CharacterId::Jason;
     studio.tab = MainTab::Outfits;
     studio.outfits_subtab = cptn_trainer_menu::bodysor_ui::OutfitsSubTab::Custom;
-    studio.text_buf = code5;
+    studio.text_buf = "KY9F-W2H7-EE58".to_string();
+    studio.share_lookup_code = "KY9FW2H7EE58".to_string();
+    studio.share_lookup_pending = false;
+    studio.share_lookup_result = Some(("KY9FW2H7EE58".to_string(), Ok(payload.clone())));
     studio.modal = cptn_trainer_menu::bodysor_ui::ModalKind::ImportOutfitCode;
     save_shot(&mut studio, w, h, &fonts, &out_dir.join("17_import_share_code.png"));
+
+    // 18. Share Outfit Result modal (12-char code + offline fallback)
+    studio.share_publish_pending = false;
+    studio.last_shared_code = Some(("Evening Streetwear".to_string(), "KY9F-W2H7-EE58".to_string(), code5.clone(), None));
+    studio.modal = cptn_trainer_menu::bodysor_ui::ModalKind::ShareOutfitResult;
+    save_shot(&mut studio, w, h, &fonts, &out_dir.join("18_share_code_result.png"));
+
+    // 19. Controller Mode preview (visible focus highlight + controller button hints bar)
+    studio.modal = cptn_trainer_menu::bodysor_ui::ModalKind::None;
+    studio.tab = MainTab::Store;
+    studio.category_idx = 1;
+    studio.item_cursor = 1;
+    studio.controller_mode = true;
+    studio.keyboard_focus_visible = true;
+    // Paint once to populate hit boxes, then focus the first store item row and capture!
+    let _ = studio.paint(w, h, &fonts);
+    studio.focused_hit = studio.default_content_focus();
+    save_shot(&mut studio, w, h, &fonts, &out_dir.join("19_controller_mode.png"));
+    studio.controller_mode = false;
+    studio.keyboard_focus_visible = false;
     println!("Rendered previews!");
 }
