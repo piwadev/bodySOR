@@ -229,7 +229,7 @@ pub fn sc(val: f32, s: f32) -> i32 {
 
 
 fn blend_px(cv: &mut Canvas, x: i32, y: i32, colour: Colour, cover: f32) {
-    if x < 0 || y < 0 || x >= cv.w || y >= cv.h || cover <= 0.0 {
+    if x < 0 || y < 0 || x >= cv.w || y >= cv.h || cover <= 0.0 || cv.y_clipped(y) {
         return;
     }
     let cover = cover.min(1.0);

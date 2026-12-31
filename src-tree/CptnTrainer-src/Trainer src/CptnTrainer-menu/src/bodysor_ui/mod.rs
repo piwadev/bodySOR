@@ -5,6 +5,7 @@ pub mod clipboard;
 pub mod item_thumbs;
 pub mod share_http;
 pub mod focus;
+pub mod scroll;
 pub mod pages_catalog;
 pub mod pages_sliders;
 pub mod pages_system;
@@ -113,6 +114,13 @@ pub struct BodySorStudio {
     pub slider_scroll: ListScroll,
     pub saved_scroll: ListScroll,
     pub admin_scroll: ListScroll,
+    pub settings_scroll: ListScroll,
+    pub category_scroll: ListScroll,
+    /// Viewport and hit range of the main list drawn in the current frame.
+    pub painted_list_clip: Option<(i32, i32, usize, usize)>,
+    pub camera_wheel_rest: i32,
+    pub dropdown_focus: Option<usize>,
+    pub scroll_focus_row: Option<(usize, usize)>,
     pub last_list_total: usize,
     pub last_list_visible: usize,
     pub filtered_cache: Option<(FilterCacheKey, Vec<u32>)>,
@@ -180,9 +188,7 @@ pub struct BodySorStudio {
     pub pad_stick_prev: u16,
     pub item_thumbs: item_thumbs::ItemThumbCache,
     pub pressed_hit: Option<usize>,
-    pub smooth_scroll_px: f32,
-    pub smooth_scroll_target: f32,
-    pub smooth_scroll_last: Option<Instant>,
+
     // Item photos (v0.07)
     /// Item currently shown on the character, and when it started being shown.
     pub photo_shown: Option<(u32, Instant)>,
@@ -201,6 +207,8 @@ pub struct BodySorStudio {
     /// Items explicitly asked to be retaken, even if a photo already exists.
     pub photo_retake: std::collections::HashSet<u32>,
     pub last_panel_x1: i32,
+    pub panel_bottom: i32,
+    pub category_clip: Option<(i32, i32)>,
     pub open_key_was_down: bool,
     pub report_key_was_down: bool,
     pub repeat_vk: Option<u8>,
@@ -265,6 +273,12 @@ impl BodySorStudio {
             slider_scroll: ListScroll::default(),
             saved_scroll: ListScroll::default(),
             admin_scroll: ListScroll::default(),
+            settings_scroll: ListScroll::default(),
+            category_scroll: ListScroll::default(),
+            painted_list_clip: None,
+            camera_wheel_rest: 0,
+            dropdown_focus: None,
+            scroll_focus_row: None,
             last_list_total: 0,
             last_list_visible: 1,
             filtered_cache: None,
@@ -325,9 +339,7 @@ impl BodySorStudio {
             pad_stick_prev: 0,
             item_thumbs: item_thumbs::ItemThumbCache::default(),
             pressed_hit: None,
-            smooth_scroll_px: 0.0,
-            smooth_scroll_target: 0.0,
-            smooth_scroll_last: None,
+
             photo_shown: None,
             photo_worn_item: None,
             photo_attempted: std::collections::HashSet::new(),
@@ -338,6 +350,8 @@ impl BodySorStudio {
             item_menu: None,
             photo_retake: std::collections::HashSet::new(),
             last_panel_x1: 860,
+            panel_bottom: 1058,
+            category_clip: None,
             open_key_was_down: false,
             report_key_was_down: false,
             repeat_vk: None,
@@ -468,7 +482,7 @@ impl BodySorStudio {
         let scrolling = self
             .last_scroll_input
             .is_some_and(|t| now.duration_since(t) < Duration::from_millis(450))
-            || (self.smooth_scroll_target - self.smooth_scroll_px).abs() > 0.5;
+            || self.any_scroll_animating();
         if scrolling || self.modal != ModalKind::None || self.category_menu_open || self.item_menu.is_some() {
             return;
         }
@@ -607,17 +621,9 @@ impl BodySorStudio {
         if self.item_thumbs.poll_background() {
             self.version = self.version.wrapping_add(1);
         }
-        // Smooth pixel-based scroll easing (<= 120 ms settle, never blocks input)
-        let diff = self.smooth_scroll_target - self.smooth_scroll_px;
-        if diff.abs() > 0.35 {
-            let dt = self.smooth_scroll_last.map_or(0.016, |t| now.duration_since(t).as_secs_f32().clamp(0.001, 0.05));
-            let alpha = 1.0 - (-dt * 26.0).exp();
-            self.smooth_scroll_px += diff * alpha;
+        if self.tick_smooth_scroll(now) {
             self.version = self.version.wrapping_add(1);
-        } else if diff != 0.0 {
-            self.smooth_scroll_px = self.smooth_scroll_target;
         }
-        self.smooth_scroll_last = Some(now);
 
         for res in share_http::drain_results() {
             match res {
@@ -755,28 +761,46 @@ impl BodySorStudio {
         false
     }
 
-    fn apply_wheel_to_active_list(&mut self, delta_rows: i32) -> bool {
-        let total = self.last_list_total;
-        let vis = self.last_list_visible;
+    pub fn controller_can_retake_photo(&mut self) -> bool {
+        let items_page = match self.tab {
+            MainTab::Wardrobe | MainTab::Store | MainTab::Hairstyles | MainTab::Makeup | MainTab::Accessories => true,
+            MainTab::FaceDetails => self.face_subtab != FaceSubTab::Morphs,
+            _ => false,
+        };
+        items_page && !self.filtered_items_cached().is_empty()
+    }
+
+    pub fn active_list_id(&self) -> Option<scroll::ListId> {
+        use scroll::ListId;
         match self.tab {
             MainTab::Wardrobe
             | MainTab::Store
             | MainTab::Hairstyles
             | MainTab::Makeup
-            | MainTab::Accessories => self.item_scroll.wheel(delta_rows, total, vis),
+            | MainTab::Accessories => Some(ListId::Items),
             MainTab::FaceDetails => {
                 if self.face_subtab == FaceSubTab::Morphs {
-                    self.slider_scroll.wheel(delta_rows, total, vis)
+                    Some(ListId::Sliders)
                 } else {
-                    self.item_scroll.wheel(delta_rows, total, vis)
+                    Some(ListId::Items)
                 }
             }
-            MainTab::Outfits => self.outfit_scroll.wheel(delta_rows, total, vis),
-            MainTab::Body => self.slider_scroll.wheel(delta_rows, total, vis),
-            MainTab::SavedCharacters => self.saved_scroll.wheel(delta_rows, total, vis),
-            MainTab::Admin => self.admin_scroll.wheel(delta_rows, total, vis),
-            _ => false,
+            MainTab::Outfits => Some(ListId::Outfits),
+            MainTab::Body => Some(ListId::Sliders),
+            MainTab::SavedCharacters => Some(ListId::Saved),
+            MainTab::Settings => Some(ListId::Settings),
+            MainTab::Admin => Some(ListId::Admin),
+            MainTab::Overview => None,
         }
+    }
+
+    /// Raw wheel delta is in 120ths of a notch; trackpads send fractional notches.
+    pub fn scroll_list_by_wheel(&mut self, id: scroll::ListId, raw: i32) -> bool {
+        let scale = self.last_scale.max(0.5);
+        let sc = self.list_scroll_mut(id);
+        // One notch moves two rows, limited to a comfortable distance for tall rows.
+        let per_notch = (sc.row_h as f32 * 2.0).min(150.0 * scale);
+        sc.wheel_px(-(raw as f32) / 120.0 * per_notch)
     }
 
     #[cfg(windows)]
@@ -787,16 +811,23 @@ impl BodySorStudio {
         let pad_edge = pad_bits & !self.pad_prev;
         if (pad_edge & 0x0040) != 0
             && self.modal == ModalKind::None
-            && matches!(self.tab, MainTab::Wardrobe | MainTab::Store | MainTab::Hairstyles | MainTab::Makeup | MainTab::Accessories | MainTab::FaceDetails)
+            && !self.category_menu_open
+            && self.controller_can_retake_photo()
         {
-            if self.item_menu.is_some() {
-                self.item_menu = None;
+            if let Some((id, _, _)) = self.item_menu.take() {
+                self.request_item_photo_retake(id);
             } else {
                 let items = self.filtered_items_cached();
-                if let Some(&id) = items.get(self.item_cursor) {
-                    let row = self.hits.iter().find(|h| h.action == HitAction::SelectItemRow(self.item_cursor));
-                    let (ax, ay) = row.map_or((self.last_panel_x1 / 2, 300), |h| (h.x0 + (h.x1 - h.x0) / 2, h.y1));
-                    self.item_menu = Some((id, ax, ay));
+                // Prefer the item under controller focus.
+                let focused_row = self.scroll_focus_row.map(|(r, _)| r).or_else(|| {
+                    self.focused_hit.and_then(|fi| {
+                        self.focus_state.rows.iter().find(|r| r.hits.contains(&fi)).map(|r| r.row)
+                    })
+                });
+                let idx = focused_row.filter(|&r| r < items.len()).unwrap_or(self.item_cursor);
+                if let Some(&id) = items.get(idx) {
+                    self.item_cursor = idx;
+                    self.request_item_photo_retake(id);
                 }
             }
             self.version = self.version.wrapping_add(1);
@@ -932,6 +963,7 @@ impl BodySorStudio {
         let on_title = knobs::title_under_mouse();
         let lmb = knobs::ll_button(0).unwrap_or_else(|| crate::poll::down(0x01));
         if on_title && lmb && !self.mouse_was_down {
+            self.scroll_focus_row = None;
             let (mx, my) = self.last_mouse;
             if self.item_menu.is_some()
                 && !self.hits.iter().any(|h| matches!(h.action, HitAction::RetakeItemPhoto(_)) && h.contains(mx, my))
@@ -991,31 +1023,36 @@ impl BodySorStudio {
         }
         self.rmb_was_down = on_title && rmb;
 
-        // Smooth pixel-based scroll momentum (~90 ms exponential settle, never blocks input).
-        let now_scroll = Instant::now();
-        let dt_s = self.smooth_scroll_last.map_or(0.016, |t| now_scroll.duration_since(t).as_secs_f32()).clamp(0.001, 0.05);
-        self.smooth_scroll_last = Some(now_scroll);
-        let scroll_diff = self.smooth_scroll_target - self.smooth_scroll_px;
-        if scroll_diff.abs() > 0.35 {
-            let alpha = 1.0 - (-dt_s * 24.0).exp();
-            self.smooth_scroll_px = self.smooth_scroll_px + scroll_diff * alpha;
-            self.version = self.version.wrapping_add(1);
-        } else if scroll_diff != 0.0 {
-            self.smooth_scroll_px = self.smooth_scroll_target;
-        }
-
-        // Point #3: Wheel scrolling routed to active list, decoupled from cursor.
-        let wheel = knobs::take_wheel();
-        if wheel != 0 {
-            if self.last_mouse.0 > self.last_panel_x1 || self.rmb_was_down {
-                let step = if wheel > 0 { 0.14 } else { -0.14 };
-                self.cam_zoom = (self.cam_zoom + step).clamp(0.45, 2.6);
-                self.push_camera();
-            } else {
-                let delta = if wheel > 0 { 2 } else { -2 };
+        // Point #3: Wheel and trackpad scrolling by pixels, routed to the active list.
+        let raw_wheel = knobs::take_wheel_raw();
+        if raw_wheel != 0 {
+            if self.category_menu_open && self.modal == ModalKind::None {
                 self.last_scroll_input = Some(Instant::now());
-                if self.apply_wheel_to_active_list(delta) {
+                self.dropdown_focus = None;
+                if self.scroll_list_by_wheel(scroll::ListId::Categories, raw_wheel) {
                     self.version = self.version.wrapping_add(1);
+                }
+            } else if self.modal != ModalKind::None {
+                // Dialogs do not pass wheel input to the list behind them.
+            } else if self.last_mouse.0 > self.last_panel_x1 || self.rmb_was_down {
+                self.camera_wheel_rest += raw_wheel;
+                let notches = self.camera_wheel_rest / 120;
+                if notches != 0 {
+                    self.camera_wheel_rest -= notches * 120;
+                    let step = if notches > 0 { 0.14 } else { -0.14 };
+                    self.cam_zoom = (self.cam_zoom + step).clamp(0.45, 2.6);
+                    self.push_camera();
+                }
+            } else {
+                self.last_scroll_input = Some(Instant::now());
+                if self.item_menu.take().is_some() {
+                    self.version = self.version.wrapping_add(1);
+                }
+                if let Some(id) = self.active_list_id() {
+                    self.scroll_focus_row = None;
+                    if self.scroll_list_by_wheel(id, raw_wheel) {
+                        self.version = self.version.wrapping_add(1);
+                    }
                 }
             }
         }
@@ -1065,7 +1102,7 @@ impl BodySorStudio {
                     if cancel && !self.search_query.is_empty() {
                         self.search_query.clear();
                         self.item_cursor = 0;
-                        self.item_scroll.offset = 0;
+                        self.item_scroll.reset();
                     }
                     self.search_focused = false;
                     self.version = self.version.wrapping_add(1);
@@ -1412,6 +1449,7 @@ impl BodySorStudio {
         let preview_after_scroll = self.focus_state.pending_row.is_some();
         self.begin_focus_paint();
         self.hits.clear();
+        self.painted_list_clip = None;
         self.last_scale = fonts.scale;
         let s = fonts.scale;
         let mut cv = Canvas::new(width, height);
@@ -1549,6 +1587,7 @@ impl BodySorStudio {
         let cw = (px + panel_w - cx - sc(24.0, s)).max(sc(200.0, s));
         let ch = (body_h - sc(if self.controller_mode { 68.0 } else { 28.0 }, s)).max(sc(160.0, s));
 
+        self.panel_bottom = py + panel_h;
         self.focus_state.content_start = self.hits.len();
         match self.tab {
             MainTab::Overview => self.paint_overview(&mut cv, cx, cy, cw, ch, fonts),
@@ -1669,6 +1708,7 @@ impl BodySorStudio {
                 MainTab::Wardrobe | MainTab::Store | MainTab::Hairstyles | MainTab::Makeup | MainTab::Accessories
             );
             let on_slider = self.focused_hit.and_then(|fi| self.hits.get(fi)).is_some_and(|h| matches!(h.action, HitAction::DragSlider { .. }));
+            let can_retake = self.controller_can_retake_photo();
             let hints: Vec<(&str, &str)> = match self.modal {
                 ModalKind::ImportOutfitCode => vec![
                     ("A", "Import"), ("B", "Cancel"), ("X", "Paste"), ("Y", "Preview"),
@@ -1676,9 +1716,19 @@ impl BodySorStudio {
                 ModalKind::ShareOutfitResult => vec![
                     ("X", "Copy 12-char"), ("Y", "Copy offline"), ("A", "Done"), ("B", "Close"),
                 ],
+                ModalKind::None if self.item_menu.is_some() => vec![
+                    ("LS click", "Retake photo"), ("B", "Close"),
+                ],
                 ModalKind::None if on_slider => vec![
                     ("LS / D-Pad", "Adjust"), ("B", "Close"), ("RS", "Camera"), ("LT/RT", "Zoom"),
                 ],
+                ModalKind::None if can_retake && !self.category_menu_open => {
+                    let mut h = vec![("A", "Select"), ("B", "Back")];
+                    if has_cats { h.push(("LB/RB", "Category")); }
+                    h.push(("LS click", "Retake photo"));
+                    h.extend([("LS", "Move"), ("RS", "Camera"), ("LT/RT", "Zoom")]);
+                    h
+                }
                 ModalKind::None if has_cats => vec![
                     ("A", "Select"), ("B", "Back"), ("LB/RB", "Category"), ("LS", "Move"), ("RS", "Camera"), ("LT/RT", "Zoom"),
                 ],

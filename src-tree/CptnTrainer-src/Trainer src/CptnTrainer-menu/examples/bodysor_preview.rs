@@ -326,5 +326,158 @@ fn main() {
     studio.controller_mode = true;
     save_shot(&mut studio, 3840, 2160, &fonts_4k, &out_dir.join("20_scaling_4k.png"));
     studio.controller_mode = false;
+
+    // 21+. Mid-scroll previews and hit-testing checks for smooth pixel scrolling.
+    {
+        use cptn_trainer_menu::bodysor_ui::{scroll::ListId, HitAction, OutfitsSubTab};
+        studio.modal = cptn_trainer_menu::bodysor_ui::ModalKind::None;
+        studio.category_menu_open = false;
+        studio.item_menu = None;
+        studio.controller_mode = false;
+        studio.keyboard_focus_visible = false;
+        studio.state.active_character = CharacterId::Jason;
+
+        // Populate longer saved-look and outfit lists.
+        for i in 0..20 {
+            studio.state.save_appearance(format!("Saved look {}", i + 1), 1735600100 + i);
+            let profile = studio.state.active_profile_mut();
+            profile.custom_outfits.push(bodysor_core::state::CustomOutfit {
+                id: format!("scrollbag{i}"),
+                name: format!("Outfit {}", i + 1),
+                items: vec![1, 2, 3],
+                created_ts: 1735600100 + i as u64,
+            });
+        }
+
+        let cases: Vec<(MainTab, ListId, &str, u32, u32)> = vec![
+            (MainTab::Store, ListId::Items, "21_scroll_store.png", 1920, 1080),
+            (MainTab::Wardrobe, ListId::Items, "22_scroll_wardrobe.png", 1920, 1080),
+            (MainTab::Outfits, ListId::Outfits, "23_scroll_bag.png", 1920, 1080),
+            (MainTab::SavedCharacters, ListId::Saved, "24_scroll_saved_looks.png", 1920, 1080),
+            (MainTab::Settings, ListId::Settings, "25_scroll_settings.png", 1280, 720),
+            (MainTab::Admin, ListId::Admin, "26_scroll_management.png", 1920, 1080),
+        ];
+        for (tab, id, name, sw, sh) in cases {
+            studio.tab = tab;
+            studio.category_idx = 0;
+            if tab == MainTab::Wardrobe {
+                let owned: Vec<u32> = studio.catalog.items.iter().take(120).map(|it| it.id).collect();
+                studio.state.owned_items.extend(owned);
+            }
+            studio.outfits_subtab = OutfitsSubTab::Custom;
+            studio.list_scroll_mut(id).reset();
+            let _ = studio.paint(sw, sh, &fonts);
+            let moved = studio.scroll_list_by_wheel(id, -60); // half a trackpad/wheel notch
+            let t0 = std::time::Instant::now();
+            studio.tick_smooth_scroll(t0 + std::time::Duration::from_millis(30));
+            let mid = studio.list_scroll_mut(id).current_px;
+            let target = studio.list_scroll_mut(id).target_px;
+            save_shot(&mut studio, sw, sh, &fonts, &out_dir.join(name));
+
+            let (top, bottom, hs, he) = studio.painted_list_clip.unwrap_or((0, 0, 0, 0));
+            for h in &studio.hits[hs..he] {
+                assert!(h.y0 >= top && h.y1 <= bottom, "{name}: hit outside list: {}..{} vs {top}..{bottom}", h.y0, h.y1);
+            }
+            if tab == MainTab::Store {
+                let mut checked = 0;
+                for h in &studio.hits[hs..he] {
+                    if let HitAction::SelectItemRow(idx) = h.action {
+                        let scroll = studio.item_scroll;
+                        let ry = top + idx as i32 * scroll.row_h - scroll.current_px.round() as i32;
+                        assert_eq!(h.y0, ry.max(top));
+                        assert_eq!(h.y1, (ry + scroll.row_h).min(bottom));
+                        let py = (h.y0 + h.y1) / 2;
+                        let px = h.x0 + 5;
+                        let hit = studio.hits.iter().rposition(|q| q.contains(px, py)).unwrap();
+                        assert_eq!(studio.hits[hit].action, HitAction::SelectItemRow(idx));
+                        checked += 1;
+                    }
+                }
+                assert!(checked > 0);
+                assert!(moved && mid > 0.0 && mid < target, "animation did not produce an intermediate frame: {mid} {target}");
+            }
+            studio.tick_smooth_scroll(t0 + std::time::Duration::from_millis(120));
+            let done = studio.list_scroll_mut(id).current_px;
+            assert_eq!(done, target);
+            assert!(moved && mid > 0.0 && mid < target, "{name}: animation did not produce an intermediate frame: {mid} {target}");
+            println!("SCROLL_CHECK {name}: moved={moved} mid={mid:.1} target={target:.1} clip={top}..{bottom}");
+
+            // Keyboard/controller focus: move to the bottom and back, keeping the focused row visible.
+            let total = studio.last_list_total;
+            if total > 1 {
+                studio.focus_state.rows.clear();
+                let _ = studio.paint(sw, sh, &fonts);
+                if let Some(first) = studio.focus_state.rows.iter().find(|r| !r.hits.is_empty()) {
+                    studio.focused_hit = Some(first.hits[0]);
+                    for _ in 0..3 {
+                        studio.step_focus(bodysor_core::nav::NavDir::Down);
+                    }
+                    let _ = studio.paint(sw, sh, &fonts);
+                    studio.tick_smooth_scroll(std::time::Instant::now() + std::time::Duration::from_millis(120));
+                    let _ = studio.paint(sw, sh, &fonts);
+                    if let Some(fi) = studio.focused_hit {
+                        let row = studio.focus_state.rows.iter().find(|r| r.hits.contains(&fi)).map(|r| r.row);
+                        if let Some(r) = row {
+                            let s = *studio.list_scroll_mut(id);
+                            let a = r as f32 * s.row_h as f32;
+                            assert!(a + 1.0 >= s.current_px && a + s.row_h as f32 <= s.current_px + s.view_h as f32 + 1.0,
+                                "{name}: focused row {r} not fully visible at {} view {}", s.current_px, s.view_h);
+                            println!("FOCUS_CHECK {name}: row {r} visible");
+                        }
+                    }
+                }
+            }
+            // Jump focus further down by repeated movement so the list must auto-scroll.
+            let _ = studio.paint(sw, sh, &fonts);
+            for _ in 0..16 {
+                if studio.focused_hit.and_then(|fi| studio.focus_state.rows.iter().find(|r| r.hits.contains(&fi))).is_none()
+                    && studio.scroll_focus_row.is_none() {
+                    break;
+                }
+                studio.step_focus(bodysor_core::nav::NavDir::Down);
+                let _ = studio.paint(sw, sh, &fonts);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            studio.tick_smooth_scroll(std::time::Instant::now() + std::time::Duration::from_millis(120));
+            let _ = studio.paint(sw, sh, &fonts);
+            if let Some(fi) = studio.focused_hit
+                && let Some(r) = studio.focus_state.rows.iter().find(|r| r.hits.contains(&fi)).map(|r| r.row)
+            {
+                let s = *studio.list_scroll_mut(id);
+                let a = r as f32 * s.row_h as f32;
+                assert!(a + 1.0 >= s.current_px && a + s.row_h as f32 <= s.current_px + s.view_h as f32 + 1.0,
+                    "{name}: auto-scroll left focused row {r} clipped at {} view {}", s.current_px, s.view_h);
+                println!("FOCUS_AUTO {name}: row {r} visible, offset {:.1}", s.current_px);
+            }
+            studio.list_scroll_mut(id).reset();
+        }
+
+        // Dropdown on a shorter screen scrolls smoothly.
+        studio.tab = MainTab::Store;
+        studio.category_idx = 0;
+        studio.category_menu_open = true;
+        studio.category_scroll.reset();
+        let _ = studio.paint(1920, 660, &fonts);
+        let moved = studio.scroll_list_by_wheel(ListId::Categories, -180);
+        studio.tick_smooth_scroll(std::time::Instant::now() + std::time::Duration::from_millis(30));
+        save_shot(&mut studio, 1920, 660, &fonts, &out_dir.join("27_scroll_dropdown.png"));
+        println!("SCROLL_CHECK dropdown: moved={moved} mid={:.1} target={:.1}", studio.category_scroll.current_px, studio.category_scroll.target_px);
+        assert!(moved);
+        let (ct, cb) = studio.category_clip.unwrap();
+        for h in studio.hits.iter().skip(studio.focus_state.content_end) {
+            if let HitAction::SelectCategory(_) = h.action {
+                assert!(h.y0 >= ct && h.y1 <= cb);
+            }
+        }
+        for _ in 0..16 {
+            studio.step_focus(bodysor_core::nav::NavDir::Down);
+            let _ = studio.paint(1920, 660, &fonts);
+        }
+        studio.tick_smooth_scroll(std::time::Instant::now() + std::time::Duration::from_millis(120));
+        let _ = studio.paint(1920, 660, &fonts);
+        println!("FOCUS_CHECK dropdown: {:?} offset {:.1}", studio.dropdown_focus, studio.category_scroll.current_px);
+        studio.category_menu_open = false;
+    }
+
     println!("Rendered previews!");
 }

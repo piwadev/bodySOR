@@ -256,6 +256,8 @@ pub(crate) struct Canvas {
     /// Every blend's alpha scale, 0-255 (255: opaque) — the menu's
     /// opacity setting fades the whole picture at once.
     pub(crate) fade: u8,
+    /// Vertical clipping range [top, bottom) for scrolling lists.
+    pub(crate) clip_y: Option<(i32, i32)>,
 }
 
 impl Canvas {
@@ -266,12 +268,21 @@ impl Canvas {
             px: vec![0; (w * h * 4) as usize],
             shadow: 0,
             fade: 255,
+            clip_y: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn y_clipped(&self, y: i32) -> bool {
+        match self.clip_y {
+            Some((top, bottom)) => y < top || y >= bottom,
+            None => false,
         }
     }
 
     /// Lays `colour` with coverage `cover` (0 to 255) over pixel (x, y).
     fn blend(&mut self, x: i32, y: i32, colour: Colour, cover: u8) {
-        if x < 0 || y < 0 || x >= self.w || y >= self.h || cover == 0 {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h || cover == 0 || self.y_clipped(y) {
             return;
         }
         let at = ((y * self.w + x) * 4) as usize;
@@ -299,7 +310,7 @@ impl Canvas {
     /// arithmetic of `blend`, worked out once for the whole run.
     fn span(&mut self, x0: i32, x1: i32, y: i32, colour: Colour) {
         let (x0, x1) = (x0.max(0), x1.min(self.w));
-        if y < 0 || y >= self.h || x1 <= x0 {
+        if y < 0 || y >= self.h || x1 <= x0 || self.y_clipped(y) {
             return;
         }
         let at = ((y * self.w + x0) * 4) as usize;

@@ -1351,6 +1351,12 @@ pub fn add_wheel(delta: i32) {
     WHEEL.fetch_add(delta, Ordering::Relaxed);
 }
 
+/// The whole wheel movement since the last take, in 120ths of a notch (up positive).
+/// Trackpads and high-resolution wheels produce values smaller than one notch.
+pub fn take_wheel_raw() -> i32 {
+    WHEEL.swap(0, Ordering::Relaxed)
+}
+
 /// The wheel's whole notches since the last take (up positive); the
 /// remainder of a part-notch stays for the next.
 pub fn take_wheel() -> i32 {

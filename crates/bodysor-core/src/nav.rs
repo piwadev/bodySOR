@@ -1,12 +1,21 @@
-//! Pure, testable list scrolling and 2D/linear focus navigation for bodySOR.
-
-/// Decoupled list scroll state: wheel scrolling moves `offset` freely within
-/// `[0, max_offset]` without snapping back to `cursor`. Only explicit cursor
-/// navigation calls `ensure_visible` to bring `cursor` into view.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Decoupled list scroll state. Once a renderer registers its geometry, the wheel,
+/// trackpad and keyboard focus move a pixel target, and the drawn offset eases to it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ListScroll {
+    /// Target position in whole rows, kept for callers that reset or inspect the list.
     pub offset: usize,
+    pub row_h: i32,
+    pub view_h: i32,
+    pub total: usize,
+    pub current_px: f32,
+    pub target_px: f32,
+    from_px: f32,
+    started: Option<std::time::Instant>,
+    synced: usize,
 }
+
+/// Smooth scrolling reaches its target in this many milliseconds.
+pub const SCROLL_SETTLE_MS: f32 = 90.0;
 
 impl ListScroll {
     /// Maximum valid scroll offset for `total` items and `visible` rows.
@@ -18,9 +27,113 @@ impl ListScroll {
         total.saturating_sub(visible)
     }
 
+    pub fn max_px(&self) -> f32 {
+        (self.total as f32 * self.row_h as f32 - self.view_h as f32).max(0.0)
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.started.is_some()
+    }
+
+    /// Immediately returns to the top (switching pages, categories or filters).
+    pub fn reset(&mut self) {
+        self.offset = 0;
+        self.synced = 0;
+        self.current_px = 0.0;
+        self.target_px = 0.0;
+        self.from_px = 0.0;
+        self.started = None;
+    }
+
+    fn sync_legacy(&mut self) {
+        if self.row_h > 0 && self.offset != self.synced {
+            let p = self.offset as f32 * self.row_h as f32;
+            if self.offset == 0 {
+                self.reset();
+            } else {
+                self.current_px = p;
+                self.target_px = p;
+                self.from_px = p;
+                self.started = None;
+                self.synced = self.offset;
+            }
+        }
+    }
+
+    fn store_target(&mut self, p: f32) {
+        let p = p.clamp(0.0, self.max_px());
+        if (p - self.target_px).abs() >= 0.01 {
+            self.from_px = self.current_px;
+            self.target_px = p;
+            self.started = Some(std::time::Instant::now());
+        }
+        if self.row_h > 0 {
+            self.offset = (self.target_px / self.row_h as f32).floor().max(0.0) as usize;
+        }
+        self.synced = self.offset;
+    }
+
+    /// Registers the geometry of the list about to be drawn.
+    pub fn configure(&mut self, total: usize, row_h: i32, view_h: i32) {
+        let row_h = row_h.max(1);
+        let view_h = view_h.max(1);
+        self.sync_legacy();
+        if self.row_h == 0 {
+            let p = self.offset as f32 * row_h as f32;
+            self.current_px = p;
+            self.target_px = p;
+            self.from_px = p;
+        } else if self.row_h != row_h {
+            let k = row_h as f32 / self.row_h as f32;
+            self.current_px *= k;
+            self.target_px *= k;
+            self.from_px *= k;
+        }
+        self.row_h = row_h;
+        self.view_h = view_h;
+        self.total = total;
+        let max = self.max_px();
+        self.target_px = self.target_px.clamp(0.0, max);
+        self.current_px = self.current_px.clamp(0.0, max);
+        self.from_px = self.from_px.clamp(0.0, max);
+        self.offset = (self.target_px / row_h as f32).floor().max(0.0) as usize;
+        self.synced = self.offset;
+    }
+
+    /// Moves the target by a pixel distance (positive = down). Returns true if it changed.
+    pub fn wheel_px(&mut self, delta_px: f32) -> bool {
+        self.sync_legacy();
+        if self.row_h <= 0 {
+            return false;
+        }
+        let prev = self.target_px;
+        self.store_target(prev + delta_px);
+        (self.target_px - prev).abs() >= 0.01
+    }
+
+    /// Advances the eased position. Returns true when a repaint is needed.
+    pub fn tick(&mut self, now: std::time::Instant) -> bool {
+        self.sync_legacy();
+        let Some(start) = self.started else { return false };
+        let t = now.saturating_duration_since(start).as_secs_f32() * 1000.0 / SCROLL_SETTLE_MS;
+        if t >= 1.0 {
+            self.current_px = self.target_px;
+            self.started = None;
+        } else {
+            let t = t.max(0.0);
+            let e = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
+            self.current_px = self.from_px + (self.target_px - self.from_px) * e;
+        }
+        true
+    }
+
     /// Clamps `offset` to the list end without coupling it to any cursor.
     #[inline]
     pub fn clamp(&mut self, total: usize, visible: usize) -> usize {
+        if self.row_h > 0 {
+            self.configure(total, self.row_h, self.view_h);
+            return self.offset;
+        }
         let max = Self::max_offset(total, visible);
         if self.offset > max {
             self.offset = max;
@@ -31,6 +144,9 @@ impl ListScroll {
     /// Applies a signed wheel delta (positive = scroll up, negative = scroll down).
     #[inline]
     pub fn wheel(&mut self, delta_rows: i32, total: usize, visible: usize) -> bool {
+        if self.row_h > 0 {
+            return self.wheel_px(-(delta_rows as f32) * self.row_h as f32);
+        }
         let prev = self.offset;
         let max = Self::max_offset(total, visible);
         if delta_rows > 0 {
@@ -44,11 +160,29 @@ impl ListScroll {
         self.offset != prev
     }
 
-    /// Scrolls minimally so `cursor` is inside `[offset, offset + visible)`.
+    /// Scrolls minimally so `cursor` is fully inside the viewport.
     /// Call this ONLY when keyboard/controller explicitly moves `cursor`,
     /// never during passive `paint()`.
     #[inline]
     pub fn ensure_visible(&mut self, cursor: usize, total: usize, visible: usize) {
+        if self.row_h > 0 {
+            self.sync_legacy();
+            if total == 0 {
+                self.reset();
+                return;
+            }
+            let c = cursor.min(total - 1);
+            let top = c as f32 * self.row_h as f32;
+            let bottom = top + self.row_h as f32;
+            let mut p = self.target_px;
+            if top < p {
+                p = top;
+            } else if bottom > p + self.view_h as f32 {
+                p = bottom - self.view_h as f32;
+            }
+            self.store_target(p);
+            return;
+        }
         if visible == 0 || total == 0 {
             self.offset = 0;
             return;
@@ -209,13 +343,36 @@ mod tests {
 
     #[test]
     fn ensure_visible_tracks_keyboard_cursor() {
-        let mut sc = ListScroll { offset: 0 };
+        let mut sc = ListScroll::default();
         sc.ensure_visible(12, 30, 10);
         assert_eq!(sc.offset, 3); // 3..13 includes 12
         sc.ensure_visible(5, 30, 10);
         assert_eq!(sc.offset, 3); // already visible, unchanged
         sc.ensure_visible(1, 30, 10);
         assert_eq!(sc.offset, 1); // scrolled up to reveal 1
+    }
+
+    #[test]
+    fn pixel_scroll_eases_and_reveals_partial_rows() {
+        let mut sc = ListScroll::default();
+        sc.configure(30, 50, 510);
+        assert!(sc.wheel_px(23.0));
+        assert_eq!(sc.target_px, 23.0);
+        let start = sc.started.unwrap();
+        sc.tick(start + std::time::Duration::from_millis(30));
+        assert!(sc.current_px > 0.0 && sc.current_px < 23.0);
+        sc.tick(start + std::time::Duration::from_millis(90));
+        assert_eq!(sc.current_px, 23.0);
+        assert!(!sc.is_animating());
+        // Row 0 is partially hidden at the top: focusing it reveals its top edge.
+        sc.ensure_visible(0, 30, 10);
+        assert_eq!(sc.target_px, 0.0);
+        sc.ensure_visible(10, 30, 10);
+        assert_eq!(sc.target_px, 40.0);
+        sc.wheel_px(100000.0);
+        assert_eq!(sc.target_px, 30.0 * 50.0 - 510.0);
+        sc.reset();
+        assert_eq!(sc.current_px, 0.0);
     }
 
     #[test]

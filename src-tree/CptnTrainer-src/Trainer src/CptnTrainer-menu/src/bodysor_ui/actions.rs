@@ -536,11 +536,13 @@ impl BodySorStudio {
                     self.tab = t;
                     self.category_idx = 0;
                     self.item_cursor = 0;
-                    self.item_scroll.offset = 0;
-                    self.outfit_scroll.offset = 0;
-                    self.slider_scroll.offset = 0;
-                    self.saved_scroll.offset = 0;
-                    self.admin_scroll.offset = 0;
+                    self.item_scroll.reset();
+                    self.outfit_scroll.reset();
+                    self.slider_scroll.reset();
+                    self.saved_scroll.reset();
+                    self.admin_scroll.reset();
+                    self.settings_scroll.reset();
+                    self.scroll_focus_row = None;
                     self.focused_hit = None;
                     self.cam_focus = bodysor_core::ui::CameraFocus::Auto;
                     self.cam_pitch = 0.0;
@@ -723,6 +725,10 @@ impl BodySorStudio {
             }
             HitAction::ToggleCategoryMenu => {
                 self.category_menu_open = !self.category_menu_open;
+                self.dropdown_focus = None;
+                if self.category_menu_open {
+                    self.category_scroll.reset();
+                }
             }
             HitAction::CloseCategoryMenu => {
                 self.category_menu_open = false;
@@ -733,7 +739,7 @@ impl BodySorStudio {
                     let cur = self.category_idx.min(total - 1) as i32;
                     self.category_idx = (cur + dir).rem_euclid(total as i32) as usize;
                     self.item_cursor = 0;
-                    self.item_scroll.offset = 0;
+                    self.item_scroll.reset();
                 }
                 self.category_menu_open = false;
                 self.update_camera_focus_for_category();
@@ -742,7 +748,7 @@ impl BodySorStudio {
                 self.category_menu_open = false;
                 self.category_idx = ci;
                 self.item_cursor = 0;
-                self.item_scroll.offset = 0;
+                self.item_scroll.reset();
                 self.update_camera_focus_for_category();
             }
             HitAction::SelectItemRow(idx) => {
@@ -789,12 +795,12 @@ impl BodySorStudio {
             HitAction::CycleFilter => {
                 self.filter = self.filter.next();
                 self.item_cursor = 0;
-                self.item_scroll.offset = 0;
+                self.item_scroll.reset();
             }
             HitAction::CycleSort => {
                 self.sort = self.sort.next();
                 self.item_cursor = 0;
-                self.item_scroll.offset = 0;
+                self.item_scroll.reset();
             }
             HitAction::FocusSearch => {
                 self.search_focused = true;
@@ -802,26 +808,26 @@ impl BodySorStudio {
             HitAction::ClearSearch => {
                 self.search_query.clear();
                 self.item_cursor = 0;
-                self.item_scroll.offset = 0;
+                self.item_scroll.reset();
             }
             HitAction::SelectSliderSubTab(st) => {
                 self.slider_subtab = st;
-                self.slider_scroll.offset = 0;
+                self.slider_scroll.reset();
                 self.focused_hit = None;
             }
             HitAction::SelectBodyGroup(gi) => {
                 self.body_group = gi;
-                self.slider_scroll.offset = 0;
+                self.slider_scroll.reset();
             }
             HitAction::SelectFaceSubTab(st) => {
                 self.face_subtab = st;
                 self.category_idx = 0;
                 self.item_cursor = 0;
-                self.item_scroll.offset = 0;
+                self.item_scroll.reset();
             }
             HitAction::SelectFaceSection(si) => {
                 self.face_section = si;
-                self.slider_scroll.offset = 0;
+                self.slider_scroll.reset();
             }
             HitAction::DragSlider { target, x0, x1 } => {
                 self.dragging_slider = Some((target, x0, x1));
@@ -915,7 +921,7 @@ impl BodySorStudio {
             }
             HitAction::SelectOutfitsSubTab(st) => {
                 self.outfits_subtab = st;
-                self.outfit_scroll.offset = 0;
+                self.outfit_scroll.reset();
                 self.focused_hit = None;
             }
             HitAction::SelectOutfitRow(idx) => {
@@ -1123,7 +1129,7 @@ impl BodySorStudio {
                 self.state.active_character = who;
                 self.category_idx = 0;
                 self.item_cursor = 0;
-                self.item_scroll.offset = 0;
+                self.item_scroll.reset();
                 self.auto_load_active_character();
                 self.persist();
             }
@@ -1159,7 +1165,7 @@ impl BodySorStudio {
             }
             HitAction::SelectAdminSubTab(st) => {
                 self.admin_subtab = st;
-                self.admin_scroll.offset = 0;
+                self.admin_scroll.reset();
                 self.focused_hit = None;
             }
             HitAction::ToggleAdminLock => {

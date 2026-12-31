@@ -6,13 +6,16 @@
 - Real item photos: when a piece is shown on your character (while browsing, on hover preview, when trying it on, or when wearing it), bodySOR saves a photo of it and uses that photo in the lists instead of the simple picture. Pieces without a photo keep the simple picture.
 - The photo is cropped to the part of the character where the piece is, such as the head for hats, the upper body for tops, or the feet for shoes, once the camera has settled and the piece has finished loading.
 - Settings has a "Save item photos while browsing" switch, which is on by default, and a "Clear item photos" button.
-- Right-click a piece, or press the left stick on a controller, to open "Retake photo" for that piece.
+- Right-click a piece and choose "Retake photo", or press the left stick on a controller, to take a new photo of that piece. The controller hints show "Retake photo" on item pages.
 
 ### Changed
 - Item photos are saved quietly in the background: only after a piece has been shown for about half a second, at most one photo per second, and never while you are scrolling. The menu does not hide while a photo is taken, so there is no blink.
 - Photos are skipped in a vehicle, in a cutscene, while clothing is still loading, while the camera is moving, and while a dialog covers the view.
 - Saved item photos are limited to 2,000 files, and the oldest are removed first. Photos load in the background.
 - List pictures are a little smaller, about the size in the design mockup, and the red glow around the menu panel is a little stronger.
+
+### Fixed
+- Lists now really scroll smoothly by pixels, including the catalog, wardrobe, outfits, saved looks, settings, management and the category menu. Partial rows are clipped at the edges, keyboard and controller focus scroll the selected row into view, and clicks select the row under the cursor.
 
 ## v0.06 - 2026-12-31
 

@@ -49,6 +49,9 @@ impl BodySorStudio {
         }
         if self.focus_state.pending_row.is_some() {
             before_row = self.focus_state.pending_row.take();
+            self.scroll_focus_row = before_row;
+        } else if self.scroll_focus_row.is_some() {
+            before_row = self.scroll_focus_row;
         }
         self.focus_state.before_row = before_row;
         self.focus_state.before_action = before_action;
@@ -145,20 +148,56 @@ impl BodySorStudio {
         } else {
             previous.or_else(|| self.default_content_focus())
         };
+        if changed || self.focus_state.reset {
+            self.scroll_focus_row = None;
+        }
+        if let Some((row, col)) = self.scroll_focus_row
+            && let Some(hit) = self.hit_for_row(row, col)
+        {
+            self.focused_hit = Some(hit);
+            self.scroll_focus_row = None;
+            if self.modal == ModalKind::None {
+                self.focus_changed_preview(hit);
+            }
+        }
         self.focus_state.reset = false;
         self.focus_state.context = context;
         self.focus_state.before_action = None;
         self.focus_state.before_row = None;
         self.list_context = self.current_list_context();
 
+        if self.category_menu_open
+            && let Some(next) = self.dropdown_focus
+        {
+            self.focused_hit = (self.focus_state.content_end..self.hits.len())
+                .find(|&i| self.hits[i].action == HitAction::SelectCategory(next))
+                .or(self.focused_hit);
+        }
+
         if self.keyboard_focus_visible
             && let Some(fi) = self.focused_hit
             && let Some(hb) = self.hits.get(fi)
+            && hb.x1 > hb.x0
+            && hb.y1 > hb.y0
         {
+            let prev_clip = cv.clip_y;
+            if let Some((top, bottom, start, end)) = self.painted_list_clip
+                && fi >= start
+                && fi < end
+            {
+                cv.clip_y = Some((top, bottom));
+            } else if self.category_menu_open
+                && matches!(hb.action, HitAction::SelectCategory(_))
+                && fi >= self.focus_state.content_end
+                && let Some(clip) = self.category_clip
+            {
+                cv.clip_y = Some(clip);
+            }
             let fw = (hb.x1 - hb.x0).max(1);
             let fh = (hb.y1 - hb.y0).max(1);
             let rad = (fh as f32 * 0.28).clamp(4.0, 12.0);
             stroke_round(cv, hb.x0, hb.y0, fw, fh, rad, 1.2, [242, 240, 236, 120]);
+            cv.clip_y = prev_clip;
         }
     }
 
@@ -198,6 +237,7 @@ impl BodySorStudio {
             MainTab::Body => Some(&mut self.slider_scroll),
             MainTab::SavedCharacters => Some(&mut self.saved_scroll),
             MainTab::Admin => Some(&mut self.admin_scroll),
+            MainTab::Settings => Some(&mut self.settings_scroll),
             _ => None,
         }
     }
@@ -205,6 +245,11 @@ impl BodySorStudio {
     fn move_to_list_row(&mut self, row: usize, col: usize) {
         let total = self.last_list_total;
         let visible = self.last_list_visible.max(1);
+        // Always bring the whole focused row into view, including rows that are
+        // only partly visible at the top or bottom edge.
+        if let Some(sc) = self.active_scroll_mut() {
+            bodysor_core::nav::focus_scroll(sc, row, total, visible);
+        }
         if let Some(hit) = self.hit_for_row(row, col) {
             if self.focus_state.pending_row.is_none() {
                 self.focused_hit = Some(hit);
@@ -212,9 +257,6 @@ impl BodySorStudio {
                 self.version = self.version.wrapping_add(1);
                 return;
             }
-        }
-        if let Some(sc) = self.active_scroll_mut() {
-            bodysor_core::nav::focus_scroll(sc, row, total, visible);
         }
         self.focus_state.pending_row = Some((row, col));
         self.version = self.version.wrapping_add(1);
@@ -244,10 +286,51 @@ impl BodySorStudio {
     }
 
     pub fn step_focus(&mut self, dir: NavDir) {
+        if self.modal == ModalKind::None && self.category_menu_open {
+            let total = self.categories_for_tab().len() + 1;
+            let cols = if total > 12 { 2 } else { 1 };
+            let rows = total.div_ceil(cols);
+            let current = self.dropdown_focus.or_else(|| {
+                self.focused_hit.and_then(|fi| {
+                    if fi < self.focus_state.content_end {
+                        return None;
+                    }
+                    match self.hits.get(fi).map(|h| &h.action) {
+                        Some(HitAction::SelectCategory(i)) => Some(*i),
+                        _ => None,
+                    }
+                })
+            });
+            let next = match current {
+                None => self.category_idx.min(total - 1),
+                Some(cur) => {
+                    let c = cur / rows;
+                    let r = cur % rows;
+                    match dir {
+                        NavDir::Up => c * rows + r.saturating_sub(1),
+                        NavDir::Down => (c * rows + (r + 1).min(rows - 1)).min(total - 1),
+                        NavDir::Left => if c > 0 { (c - 1) * rows + r } else { cur },
+                        NavDir::Right => if c + 1 < cols { ((c + 1) * rows + r).min(total - 1) } else { cur },
+                        NavDir::Next => (cur + 1).min(total - 1),
+                        NavDir::Prev => cur.saturating_sub(1),
+                    }
+                }
+            };
+            self.dropdown_focus = Some(next);
+            self.category_scroll.ensure_visible(next % rows, rows, 1);
+            if let Some(fi) = (self.focus_state.content_end..self.hits.len())
+                .find(|&i| self.hits[i].action == HitAction::SelectCategory(next))
+            {
+                self.focused_hit = Some(fi);
+            }
+            self.version = self.version.wrapping_add(1);
+            return;
+        }
         if self.modal == ModalKind::None {
             let position = self
                 .focus_state
                 .pending_row
+                .or(self.scroll_focus_row)
                 .or_else(|| self.focused_hit.and_then(|fi| self.list_position(fi)));
             if let Some((row, col)) = position {
                 let total = self.last_list_total;

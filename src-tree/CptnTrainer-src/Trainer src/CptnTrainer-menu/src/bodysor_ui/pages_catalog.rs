@@ -8,6 +8,7 @@ use bodysor_core::ui::{MainTab, SortMode, StoreFilter};
 use crate::paint::Canvas;
 
 use super::BodySorStudio;
+use super::scroll::{ListId, thumb_y};
 use super::theme::*;
 
 
@@ -500,11 +501,12 @@ impl BodySorStudio {
         if self.item_cursor >= items.len() {
             self.item_cursor = items.len().saturating_sub(1);
         }
-        let scroll = self.item_scroll.clamp(items.len(), visible);
         let focused_action = self.focused_hit.and_then(|fi| self.hits.get(fi)).map(|h| h.action.clone());
+        let sv = self.begin_scroll_list(cv, ListId::Items, items.len(), row_h, inner_y, inner_h);
+        let my = sv.mouse_y(my);
 
-        for slot in 0..visible {
-            let idx = scroll + slot;
+        for slot in 0..sv.count {
+            let idx = sv.first + slot;
             if idx >= items.len() {
                 break;
             }
@@ -514,10 +516,10 @@ impl BodySorStudio {
             };
             let item = &item_cloned;
             self.begin_list_row(idx);
-            let ry = inner_y + (slot as i32) * row_h;
+            let ry = sv.y(slot);
             let selected = idx == self.item_cursor;
             let hov = mx >= x && mx < x + w && my >= ry && my < ry + row_h;
-            if slot > 0 && !selected {
+            if idx > 0 && !selected {
                 fill_rect(cv, x + sc(12.0, s), ry, w - sc(24.0, s), 1, HAIRLINE);
             }
 
@@ -627,13 +629,13 @@ impl BodySorStudio {
             });
         }
         self.end_list_rows();
+        self.end_scroll_list(cv, &sv);
 
-        if items.len() > visible {
+        if sv.max > 0.0 {
             let sb_x = x + w - sc(2.0, s);
-            let thumb_h = ((list_h * visible as i32) / items.len() as i32).max(sc(24.0, s));
-            let max_scroll = items.len().saturating_sub(visible).max(1);
-            let thumb_y = list_y + ((list_h - thumb_h) * scroll as i32) / max_scroll as i32;
-            fill_round(cv, sb_x, thumb_y, sc(3.0, s).max(2), thumb_h, 1.5, [255, 255, 255, 46]);
+            let thumb_h = ((list_h as f32 * inner_h as f32 / (items.len().max(1) as f32 * row_h as f32)) as i32).clamp(sc(24.0, s).min(list_h), list_h);
+            let ty = thumb_y(list_y, list_h, thumb_h, sv.position, sv.max);
+            fill_round(cv, sb_x, ty, sc(3.0, s).max(2), thumb_h, 1.5, [255, 255, 255, 46]);
         }
     }
 
@@ -653,7 +655,10 @@ impl BodySorStudio {
         let row_h = sc(36.0, s);
         let cols = if total > 12 { 2 } else { 1 };
         let rows = total.div_ceil(cols);
-        let menu_h = rows as i32 * row_h + sc(12.0, s);
+        let bottom_limit = (self.panel_bottom.min(cv.h) - sc(if self.controller_mode { 48.0 } else { 12.0 }, s));
+        let available = (bottom_limit - ay - sc(12.0, s)).max(row_h * 2);
+        let view_h = (rows as i32 * row_h).min(available);
+        let menu_h = view_h + sc(12.0, s);
         let menu_w = aw;
         let mx0 = ax;
         let my0 = ay;
@@ -664,26 +669,40 @@ impl BodySorStudio {
         fill_round(cv, mx0, my0, menu_w, menu_h, sc(12.0, s) as f32, [26, 26, 29, 255]);
         stroke_round(cv, mx0, my0, menu_w, menu_h, sc(12.0, s) as f32, 1.0, [255, 255, 255, 22]);
         let col_w = (menu_w - sc(12.0, s)) / cols as i32;
-        for ci in 0..total {
-            let c = ci / rows;
-            let r = ci % rows;
-            let ix = mx0 + sc(6.0, s) + c as i32 * col_w;
-            let iy = my0 + sc(6.0, s) + r as i32 * row_h;
-            let label = if ci == 0 {
-                "All categories".to_string()
-            } else {
-                self.catalog.categories[cats[ci - 1]].label_for(gender).to_string()
-            };
-            let active = self.category_idx == ci;
-            let hov = mx >= ix && mx < ix + col_w && my >= iy && my < iy + row_h;
-            if hov {
-                fill_round(cv, ix, iy + 1, col_w - sc(2.0, s), row_h - 2, sc(8.0, s) as f32, BG_HOVER);
+        let sv = self.begin_scroll_list(cv, ListId::Categories, rows, row_h, my0 + sc(6.0, s), view_h);
+        let my = sv.mouse_y(my);
+        self.category_clip = Some((sv.top, sv.bottom));
+        for slot in 0..sv.count {
+            let r = sv.first + slot;
+            for c in 0..cols {
+                let ci = c * rows + r;
+                if ci >= total {
+                    continue;
+                }
+                let ix = mx0 + sc(6.0, s) + c as i32 * col_w;
+                let iy = sv.y(slot);
+                let label = if ci == 0 {
+                    "All categories".to_string()
+                } else {
+                    self.catalog.categories[cats[ci - 1]].label_for(gender).to_string()
+                };
+                let active = self.category_idx == ci;
+                let hov = mx >= ix && mx < ix + col_w && my >= iy && my < iy + row_h;
+                if hov {
+                    fill_round(cv, ix, iy + 1, col_w - sc(2.0, s), row_h - 2, sc(8.0, s) as f32, BG_HOVER);
+                }
+                if active {
+                    fill_circle(cv, (ix + sc(14.0, s)) as f32, (iy + row_h / 2) as f32, sc(3.0, s) as f32, RED);
+                }
+                draw_text_clipped(cv, &fonts.body, ix + sc(26.0, s), baseline_center(iy, row_h, &fonts.body), col_w - sc(34.0, s), &label, if active { TEXT_PRI } else { TEXT_SEC });
+                self.hits.push(HitBox { x0: ix, y0: iy, x1: ix + col_w, y1: iy + row_h, action: HitAction::SelectCategory(ci) });
             }
-            if active {
-                fill_circle(cv, (ix + sc(14.0, s)) as f32, (iy + row_h / 2) as f32, sc(3.0, s) as f32, RED);
-            }
-            draw_text_clipped(cv, &fonts.body, ix + sc(26.0, s), baseline_center(iy, row_h, &fonts.body), col_w - sc(34.0, s), &label, if active { TEXT_PRI } else { TEXT_SEC });
-            self.hits.push(HitBox { x0: ix, y0: iy, x1: ix + col_w, y1: iy + row_h, action: HitAction::SelectCategory(ci) });
+        }
+        self.end_scroll_list(cv, &sv);
+        if sv.max > 0.0 {
+            let thumb_h = ((view_h as f32 * view_h as f32 / (rows as f32 * row_h as f32)) as i32).clamp(sc(20.0, s).min(view_h), view_h);
+            let ty = thumb_y(sv.top, view_h, thumb_h, sv.position, sv.max);
+            fill_round(cv, mx0 + menu_w - sc(5.0, s), ty, sc(3.0, s).max(2), thumb_h, 1.5, [255, 255, 255, 70]);
         }
     }
 
@@ -791,10 +810,12 @@ impl BodySorStudio {
                 let visible = (list_h / row_h).max(1) as usize;
                 self.last_list_total = outfits.len();
                 self.last_list_visible = visible;
-                let scroll = self.outfit_scroll.clamp(outfits.len(), visible);
-                for (slot, o) in outfits.iter().skip(scroll).take(visible).enumerate() {
+                let sv = self.begin_scroll_list(cv, ListId::Outfits, outfits.len(), row_h, list_y, list_h);
+                let my = sv.mouse_y(my);
+                let scroll = sv.first;
+                for (slot, o) in outfits.iter().skip(scroll).take(sv.count).enumerate() {
                     let i = scroll + slot;
-                    let ry = list_y + (slot as i32) * row_h;
+                    let ry = sv.y(slot);
                     self.begin_list_row(i);
                     let sel = i == self.outfit_cursor;
                     let hov = mx >= x && mx < x + w && my >= ry && my < ry + row_h;
@@ -877,13 +898,14 @@ impl BodySorStudio {
                         action: HitAction::SelectOutfitRow(i),
                     });
                 }
-                if outfits.len() > visible {
+                self.end_list_rows();
+                self.end_scroll_list(cv, &sv);
+                if sv.max > 0.0 {
                     let sb_x = x + w - sc(5.0, s);
                     let thumb_h =
-                        ((list_h * visible as i32) / outfits.len() as i32).max(sc(20.0, s));
-                    let max_scroll = outfits.len().saturating_sub(visible).max(1);
-                    let thumb_y = list_y + ((list_h - thumb_h) * scroll as i32) / max_scroll as i32;
-                    fill_round(cv, sb_x, thumb_y, sc(3.0, s).max(2), thumb_h, 1.5, [255, 255, 255, 46]);
+                        ((list_h as f32 * list_h as f32 / (outfits.len().max(1) as f32 * row_h as f32)) as i32).clamp(sc(20.0, s).min(list_h), list_h);
+                    let ty = thumb_y(list_y, list_h, thumb_h, sv.position, sv.max);
+                    fill_round(cv, sb_x, ty, sc(3.0, s).max(2), thumb_h, 1.5, [255, 255, 255, 46]);
                 }
             }
             OutfitsSubTab::Custom => {
@@ -901,12 +923,14 @@ impl BodySorStudio {
                 let visible = (list_h / row_h).max(1) as usize;
                 self.last_list_total = outfits.len();
                 self.last_list_visible = visible;
-                let scroll = self.outfit_scroll.clamp(outfits.len(), visible);
+                let sv = self.begin_scroll_list(cv, ListId::Outfits, outfits.len(), row_h, list_y, list_h);
+                let my = sv.mouse_y(my);
+                let scroll = sv.first;
                 let active_preview_name = self.preview.active_target().map(|t| t.label.clone());
-                for (slot, o) in outfits.iter().skip(scroll).take(visible).enumerate() {
-                    let ry = list_y + (slot as i32) * row_h;
+                for (slot, o) in outfits.iter().skip(scroll).take(sv.count).enumerate() {
+                    let ry = sv.y(slot);
                     self.begin_list_row(scroll + slot);
-                    if slot > 0 {
+                    if scroll + slot > 0 {
                         fill_rect(cv, x, ry, w, 1, HAIRLINE);
                     }
                     let hov = mx >= x && mx < x + w && my >= ry && my < ry + row_h;
@@ -1034,13 +1058,14 @@ impl BodySorStudio {
                         ax += bw + sc(2.0, s);
                     }
                 }
-                if outfits.len() > visible {
+                self.end_list_rows();
+                self.end_scroll_list(cv, &sv);
+                if sv.max > 0.0 {
                     let sb_x = x + w - sc(5.0, s);
                     let thumb_h =
-                        ((list_h * visible as i32) / outfits.len() as i32).max(sc(20.0, s));
-                    let max_scroll = outfits.len().saturating_sub(visible).max(1);
-                    let thumb_y = list_y + ((list_h - thumb_h) * scroll as i32) / max_scroll as i32;
-                    fill_round(cv, sb_x, thumb_y, sc(3.0, s).max(2), thumb_h, 1.5, [255, 255, 255, 46]);
+                        ((list_h as f32 * list_h as f32 / (outfits.len().max(1) as f32 * row_h as f32)) as i32).clamp(sc(20.0, s).min(list_h), list_h);
+                    let ty = thumb_y(list_y, list_h, thumb_h, sv.position, sv.max);
+                    fill_round(cv, sb_x, ty, sc(3.0, s).max(2), thumb_h, 1.5, [255, 255, 255, 46]);
                 }
             }
         }
