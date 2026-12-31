@@ -14,6 +14,16 @@ VER=$(tr -d '[:space:]' < "$ROOT/VERSION" | sed 's/^[vV]//')
 TAG="v$VER"
 echo "Building bodySOR $TAG"
 
+# Stop before building if the current version has no changelog entries
+if ! awk -v tag="$TAG" '
+  /^## / { if (active) exit; active = (index(substr($0, 4), tag) == 1); next }
+  active && /^- +[^ ]/ { found=1 }
+  END { exit !found }
+' "$ROOT/CHANGELOG.md"; then
+  echo "CHANGELOG.md has no entries for $TAG. Add them before building." >&2
+  exit 1
+fi
+
 # Keep embedded changelog in sync with repo root
 cp -f "$ROOT/CHANGELOG.md" "$SRC/CHANGELOG.md"
 

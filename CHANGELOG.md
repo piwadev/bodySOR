@@ -1,5 +1,17 @@
 # bodySOR Changelog
 
+## v0.06 - 2026-12-31
+
+### Changed
+- New look for the menu: a dark panel with a red glowing border, a red logo, icons in the sidebar, a red outline on the active page and the selected item, and a Buy button with a cart icon. The game view next to the menu stays completely clear.
+- The search, Show and Sort controls, the category picker, the buy options, the controller hints and the camera bar all use the same new style.
+- Lists scroll smoothly instead of jumping row by row, and every button reacts the moment you hover or press it.
+- The menu scales cleanly at 1080p, 1440p, 4K and on ultrawide screens.
+
+### Added
+- Every clothing item and accessory shows a small picture of its type (t-shirt, tank, hoodie, pants, shoes, hat, glasses and more) in its own colour, so you can see right away what it is.
+- The import screen for shared outfits shows small pictures of the pieces.
+
 ## v0.05
 
 ### Added
