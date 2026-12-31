@@ -155,6 +155,8 @@ pub struct Settings {
     /// Optional HTTPS endpoint URL for 12-character online share codes.
     pub share_backend_url: String,
     pub accent_red_intensity: f32,
+    /// Save a photo of each item when it is shown on the character while browsing.
+    pub save_item_photos: bool,
 }
 
 impl Default for Settings {
@@ -170,6 +172,7 @@ impl Default for Settings {
             dress_animation: true,
             share_backend_url: crate::share::DEFAULT_SHARE_BACKEND_URL.to_string(),
             accent_red_intensity: 1.0,
+            save_item_photos: true,
         }
     }
 }

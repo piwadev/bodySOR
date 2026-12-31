@@ -133,6 +133,7 @@ pub fn serialize_state(state: &BodySorState) -> String {
     set.insert("force_outfit".into(), Value::Boolean(state.settings.force_outfit));
     set.insert("dress_animation".into(), Value::Boolean(state.settings.dress_animation));
     set.insert("share_backend_url".into(), Value::String(state.settings.share_backend_url.clone()));
+    set.insert("save_item_photos".into(), Value::Boolean(state.settings.save_item_photos));
     root.insert("settings".into(), Value::Table(set));
 
     let mut profs = toml::map::Map::new();
@@ -319,6 +320,7 @@ pub fn deserialize_state(raw: &str, catalog: &mut Catalog) -> Result<BodySorStat
         if let Some(v) = set.get("force_outfit").and_then(Value::as_bool) { state.settings.force_outfit = v; }
         if let Some(v) = set.get("dress_animation").and_then(Value::as_bool) { state.settings.dress_animation = v; }
         if let Some(v) = set.get("share_backend_url").and_then(Value::as_str) { if !v.trim().is_empty() { state.settings.share_backend_url = v.to_string(); } }
+        if let Some(v) = set.get("save_item_photos").and_then(Value::as_bool) { state.settings.save_item_photos = v; }
     }
 
     let read_f32_map = |t: Option<&toml::map::Map<String, Value>>| -> BTreeMap<String, f32> {

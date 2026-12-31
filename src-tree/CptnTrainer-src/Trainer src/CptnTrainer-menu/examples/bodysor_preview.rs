@@ -14,7 +14,7 @@ fn save_shot(studio: &mut BodySorStudio, w: u32, h: u32, fonts: &StudioFonts, pa
 }
 
 fn main() {
-    let out_dir = PathBuf::from(r"Z:\workspace\bodysor\preview\v0.06");
+    let out_dir = PathBuf::from(r"Z:\workspace\bodysor\preview\v0.07");
     let _ = std::fs::create_dir_all(&out_dir);
 
     let (w, h) = (1920u32, 1080u32);
@@ -28,6 +28,85 @@ fn main() {
     studio.bodyshape_ready = true;
     studio.pose_morphs_ready = true;
     studio.state.active_character = CharacterId::Jason;
+
+
+    // Seed a few sample item photos (as if captured from the character) so the list shows photos mixed with silhouettes.
+    {
+        let sample = |kind: u8, col: [u8; 3]| -> cptn_trainer_menu::bodysor_thumbs::ThumbImage {
+            let sz = 144usize;
+            let mut rgba = vec![0u8; sz * sz * 4];
+            for y in 0..sz {
+                for x in 0..sz {
+                    let fx = x as f32 / sz as f32;
+                    let fy = y as f32 / sz as f32;
+                    let i = (y * sz + x) * 4;
+                    // Soft studio backdrop with a vignette.
+                    let v = (1.0 - ((fx - 0.5).powi(2) + (fy - 0.42).powi(2)) * 1.1).clamp(0.5, 1.0);
+                    let bg = [74.0 * v, 66.0 * v, 62.0 * v];
+                    // Shoulders / neck hint behind the garment.
+                    let skin = (fx - 0.5).abs() < 0.07 && fy > 0.08 && fy < 0.30 || (fy > 0.24 && fy < 0.36 && (fx - 0.5).abs() < 0.34 - (fy - 0.24) * 0.4);
+                    let mut px = if skin { [176.0 * v, 132.0 * v, 108.0 * v] } else { bg };
+                    let inside = match kind {
+                        0 => {
+                            let dx = (fx - 0.5) / 0.27;
+                            let dy = (fy - 0.50) / 0.26;
+                            (dx * dx + dy * dy < 1.0 && fy < 0.52) || (fy >= 0.50 && fy < 0.60 && fx > 0.24 && fx < 0.80)
+                        }
+                        1 => {
+                            let torso = (fx - 0.5).abs() < 0.22 && fy > 0.30 && fy < 0.86;
+                            let sleeve = fy > 0.30 && fy < 0.52 && (fx - 0.5).abs() < 0.36 && (fx - 0.5).abs() >= 0.22;
+                            let neck = (fx - 0.5).abs() < 0.09 && fy > 0.26 && fy < 0.34;
+                            (torso || sleeve) && !neck
+                        }
+                        _ => {
+                            let dx = (fx - 0.5) / 0.24;
+                            let dy = (fy - 0.52) / 0.30;
+                            dx * dx + dy * dy < 1.0 && fy > 0.30
+                        }
+                    };
+                    if inside {
+                        let light = 0.86 + 0.30 * (1.0 - fx) + 0.10 * (1.0 - fy);
+                        let fold = 1.0 + 0.06 * ((fx * 40.0).sin());
+                        px = [col[0] as f32 * light * fold, col[1] as f32 * light * fold, col[2] as f32 * light * fold];
+                    }
+                    for c in 0..3 {
+                        rgba[i + c] = px[c].clamp(0.0, 255.0) as u8;
+                    }
+                    rgba[i + 3] = 255;
+                }
+            }
+            cptn_trainer_menu::bodysor_thumbs::ThumbImage { w: sz as u32, h: sz as u32, rgba }
+        };
+        studio.tab = MainTab::Store;
+        studio.category_idx = 0;
+        let ids = studio.filtered_items();
+        let kinds = [0u8, 2, 2, 2];
+        let cols = [[214, 70, 110], [40, 40, 44], [150, 150, 156], [90, 92, 100]];
+        for (n, &id) in ids.iter().take(4).enumerate() {
+            studio.item_thumbs.seed_photo(id, sample(kinds[n], cols[n]));
+        }
+        let tops: Vec<u32> = studio
+            .catalog
+            .items
+            .iter()
+            .filter(|it| it.name.contains("T-Shirt") || it.name.contains("Tank"))
+            .map(|it| it.id)
+            .take(40)
+            .collect();
+        for &id in tops.iter() {
+            let name = studio.catalog.get(id).map(|i| i.name.clone()).unwrap_or_default();
+            let variant = studio.catalog.get(id).map(|i| i.variant.clone()).unwrap_or_default();
+            let col = if variant.contains("Pink") || name.contains("Pink") {
+                [236, 176, 196]
+            } else if variant.contains("Cream") {
+                [226, 210, 176]
+            } else {
+                [232, 232, 228]
+            };
+            studio.item_thumbs.seed_photo(id, sample(1, col));
+        }
+        studio.category_idx = 0;
+    }
 
     // 01. Overview
     studio.tab = MainTab::Overview;

@@ -674,11 +674,17 @@ pub fn run() {
                     thumbnail(game.hwnd, rect);
                 }
                 if work & knobs::BODYSOR_THUMB != 0 {
-                    // Hide the studio overlay for this capture so the character is photographed cleanly.
-                    overlay.menu.hide();
-                    overlay.mods.hide();
-                    overlay.pointer.hide();
-                    bodysor_thumb(game.hwnd, rect);
+                    if let Some(photo) = knobs::take_bodysor_item_photo() {
+                        // Item photos read the game's own window only, so the menu never has to
+                        // hide and there is no blink. Cropping and saving run on a worker thread.
+                        bodysor_item_photo(game.hwnd, rect, photo);
+                    } else {
+                        // Hide the studio overlay for this capture so the character is photographed cleanly.
+                        overlay.menu.hide();
+                        overlay.mods.hide();
+                        overlay.pointer.hide();
+                        bodysor_thumb(game.hwnd, rect);
+                    }
                 }
                 // The menu: shown while open, repainted when its picture, its
                 // place or the sliding band changed.
@@ -1451,6 +1457,36 @@ fn capture(
     std::fs::write(path, png).map_err(|e| e.to_string())
 }
 
+/// Captures one item photo from the game's window alone (no overlay, no screen fallback,
+/// so the menu is never hidden) and hands the frame to a worker that crops and saves it.
+fn bodysor_item_photo(
+    hwnd: Option<HWND>,
+    rect: (i32, i32, u32, u32),
+    (item_id, path, focus, close_up): (u32, std::path::PathBuf, u8, bool),
+) {
+    match grab(hwnd, rect, false) {
+        Ok((w, h, rgba)) => {
+            std::thread::spawn(move || {
+                match cptn_trainer_menu::bodysor_thumbs::save_item_photo(&path, w, h, &rgba, focus, close_up) {
+                    Ok(()) => knobs::notify_bodysor_thumb_done(format!("item:{item_id}")),
+                    Err(why) => {
+                        knobs::notify_bodysor_thumb_done(format!("itemfail:{item_id}"));
+                        log(&format!("bodySOR item photo failed: {why}"));
+                    }
+                }
+            });
+        }
+        Err(why) => {
+            knobs::notify_bodysor_thumb_done(format!("itemfail:{item_id}"));
+            log(&format!("bodySOR item photo capture failed: {why}"));
+        }
+    }
+    // Another queued photo, or an outfit thumbnail, may still be waiting.
+    if knobs::bodysor_thumb_pending() {
+        knobs::set_bodysor_thumb_work();
+    }
+}
+
 /// The picture of an object or a menu entry the trainer asked for
 /// ([`knobs::ask_thumbnail`]): a square of the game's frame.
 
@@ -1459,6 +1495,9 @@ fn bodysor_thumb(hwnd: Option<HWND>, rect: (i32, i32, u32, u32)) {
     let Some((outfit_id, path)) = knobs::take_bodysor_thumb() else {
         return;
     };
+    if knobs::bodysor_thumb_pending() {
+        knobs::set_bodysor_thumb_work();
+    }
     match grab(hwnd, rect, true)
         .and_then(|(w, h, rgba)| cptn_trainer_menu::bodysor_thumbs::save_cropped_thumb(&path, w, h, &rgba))
     {

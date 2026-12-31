@@ -12,6 +12,7 @@ use crate::bodysor_thumbs::{ThumbImage, item_thumb_path, load_item_thumb};
 use crate::paint::Canvas;
 
 const MAX_CACHE: usize = 256;
+const MAX_DISK_CACHE: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GarmentKind {
@@ -24,6 +25,8 @@ static DISK_READY: Mutex<VecDeque<(u32, Option<ThumbImage>)>> = Mutex::new(VecDe
 pub struct ItemThumbCache {
     disk: HashMap<u32, Option<ThumbImage>>,
     disk_requested: HashSet<u32>,
+    disk_order: VecDeque<u32>,
+    seeded: HashSet<u32>,
     silhouettes: HashMap<(u32, u32), ThumbImage>,
     order: VecDeque<(u32, u32)>,
 }
@@ -33,6 +36,8 @@ impl Default for ItemThumbCache {
         Self {
             disk: HashMap::new(),
             disk_requested: HashSet::new(),
+            disk_order: VecDeque::new(),
+            seeded: HashSet::new(),
             silhouettes: HashMap::new(),
             order: VecDeque::new(),
         }
@@ -44,8 +49,22 @@ impl ItemThumbCache {
         let mut q = DISK_READY.lock().unwrap_or_else(|e| e.into_inner());
         let mut changed = false;
         while let Some((id, img)) = q.pop_front() {
+            if self.seeded.contains(&id) {
+                continue;
+            }
             if img.is_some() { changed = true; }
+            if !self.disk.contains_key(&id) {
+                self.disk_order.push_back(id);
+            }
             self.disk.insert(id, img);
+        }
+        // Bounded in-memory photo cache (LRU by insertion order).
+        while self.disk_order.len() > MAX_DISK_CACHE {
+            if let Some(old) = self.disk_order.pop_front() {
+                self.disk.remove(&old);
+                self.disk_requested.remove(&old);
+                changed = true;
+            }
         }
         changed
     }
@@ -53,16 +72,13 @@ impl ItemThumbCache {
     pub fn get_or_render(&mut self, item: &CatalogItem, cat_label: &str, section: SectionKind, tile_px: u32) -> &ThumbImage {
         let tile_px = tile_px.clamp(24, 96);
         if !self.disk.contains_key(&item.id) && self.disk_requested.insert(item.id) {
+            // Existence check and decode both happen off the UI thread.
             let id = item.id;
-            if item_thumb_path(id).exists() {
-                std::thread::spawn(move || {
-                    let loaded = load_item_thumb(id);
-                    let mut q = DISK_READY.lock().unwrap_or_else(|e| e.into_inner());
-                    q.push_back((id, loaded));
-                });
-            } else {
-                self.disk.insert(id, None);
-            }
+            std::thread::spawn(move || {
+                let loaded = if item_thumb_path(id).exists() { load_item_thumb(id) } else { None };
+                let mut q = DISK_READY.lock().unwrap_or_else(|e| e.into_inner());
+                q.push_back((id, loaded));
+            });
         }
         if let Some(Some(img)) = self.disk.get(&item.id) {
             return img;
@@ -81,9 +97,42 @@ impl ItemThumbCache {
         self.silhouettes.get(&key).expect("just inserted")
     }
 
+    /// Some(true) photo loaded, Some(false) no photo on disk, None not checked yet.
+    pub fn photo_state(&self, item_id: u32) -> Option<bool> {
+        self.disk.get(&item_id).map(|o| o.is_some())
+    }
+
+    /// Starts the off-thread disk check for an item if it has not been requested.
+    pub fn request_disk(&mut self, item_id: u32) {
+        if !self.disk.contains_key(&item_id) && self.disk_requested.insert(item_id) {
+            std::thread::spawn(move || {
+                let loaded = if item_thumb_path(item_id).exists() { load_item_thumb(item_id) } else { None };
+                let mut q = DISK_READY.lock().unwrap_or_else(|e| e.into_inner());
+                q.push_back((item_id, loaded));
+            });
+        }
+    }
+
     pub fn invalidate_disk(&mut self, item_id: u32) {
         self.disk.remove(&item_id);
         self.disk_requested.remove(&item_id);
+        self.disk_order.retain(|&x| x != item_id);
+    }
+
+    pub fn invalidate_all_disk(&mut self) {
+        self.disk.clear();
+        self.disk_requested.clear();
+        self.disk_order.clear();
+    }
+
+    /// Preview-only: show a photo for an item without touching disk.
+    pub fn seed_photo(&mut self, item_id: u32, img: ThumbImage) {
+        self.disk_requested.insert(item_id);
+        if !self.disk.contains_key(&item_id) {
+            self.disk_order.push_back(item_id);
+        }
+        self.disk.insert(item_id, Some(img));
+        self.seeded.insert(item_id);
     }
 }
 

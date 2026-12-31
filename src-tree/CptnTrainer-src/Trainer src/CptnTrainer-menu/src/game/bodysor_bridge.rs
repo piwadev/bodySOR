@@ -227,6 +227,10 @@ pub struct LiveGameSnapshot {
     pub wardrobe_pending_count: usize,
     /// Human-readable status of the last wardrobe sync step.
     pub wardrobe_last_status: String,
+    /// Preview camera is rendering and its focus transition has settled.
+    pub camera_settled: bool,
+    /// A clothing preview/equip/restore job is streaming or queued.
+    pub clothing_busy: bool,
 }
 
 impl Default for LiveGameSnapshot {
@@ -247,6 +251,8 @@ impl Default for LiveGameSnapshot {
             wardrobe_pool_most: 0,
             wardrobe_pending_count: 0,
             wardrobe_last_status: String::new(),
+            camera_settled: false,
+            clothing_busy: false,
             leaked_assets_released: 0,
             last_error: None,
         }
@@ -332,6 +338,8 @@ static BRIDGE: Mutex<BridgeState> = Mutex::new(BridgeState {
         wardrobe_pool_most: 0,
         wardrobe_pending_count: 0,
         wardrobe_last_status: String::new(),
+        camera_settled: false,
+        clothing_busy: false,
         leaked_assets_released: 0,
         last_error: None,
     },
@@ -349,6 +357,8 @@ static BRIDGE: Mutex<BridgeState> = Mutex::new(BridgeState {
         smooth_yaw_deg: None,
         smooth_pitch_deg: None,
         smooth_cam_z_off: None,
+        settled: false,
+        rendering: false,
     },
     saved_before_preview: None,
     saved_for_toggle: None,
@@ -589,6 +599,8 @@ pub unsafe fn script_tick<F, S>(
 
     // 1. Tick scripted preview camera on the script thread.
     unsafe { b.camera.tick(ped_ref, &mut call_native) };
+    b.snapshot.camera_settled = b.camera.settled && b.camera.rendering;
+    b.snapshot.clothing_busy = b.pending.is_some() || !b.queue.is_empty();
     // 1b. While the studio menu is open, block punching, shooting, weapon drawing and
     // conflicting gameplay actions while keeping camera orbit/look free.
     if b.camera.active {

@@ -568,6 +568,39 @@ impl BodySorStudio {
                     let _ = cost;
                 }
             }
+            HitAction::ToggleSaveItemPhotos => {
+                self.state.settings.save_item_photos = !self.state.settings.save_item_photos;
+                self.persist();
+                self.toast(
+                    if self.state.settings.save_item_photos {
+                        "Item photos will be saved while browsing"
+                    } else {
+                        "Saving item photos is off"
+                    },
+                    false,
+                );
+            }
+            HitAction::ClearItemPhotos => {
+                let n = crate::bodysor_thumbs::clear_item_photos();
+                self.item_thumbs.invalidate_all_disk();
+                self.photo_attempted.clear();
+                self.photo_queue.clear();
+                self.toast(format!("Cleared {n} item photos"), false);
+                self.version = self.version.wrapping_add(1);
+            }
+            HitAction::OpenItemMenu(id) => {
+                let (mx, my) = self.last_mouse;
+                self.item_menu = Some((id, mx, my));
+                self.version = self.version.wrapping_add(1);
+            }
+            HitAction::CloseItemMenu => {
+                self.item_menu = None;
+                self.version = self.version.wrapping_add(1);
+            }
+            HitAction::RetakeItemPhoto(id) => {
+                self.item_menu = None;
+                self.request_item_photo_retake(id);
+            }
             HitAction::ToggleDressAnimation => {
                 self.state.settings.dress_animation = !self.state.settings.dress_animation;
                 self.persist();
@@ -1235,6 +1268,7 @@ impl BodySorStudio {
     }
 
     fn commit_item_now(&mut self, item_id: u32, buy: bool) {
+        self.photo_worn_item = Some(item_id);
         let _ = self.preview.cancel();
         #[cfg(windows)]
         if self.game_connected && self.metaped_ready {

@@ -183,6 +183,23 @@ pub struct BodySorStudio {
     pub smooth_scroll_px: f32,
     pub smooth_scroll_target: f32,
     pub smooth_scroll_last: Option<Instant>,
+    // Item photos (v0.07)
+    /// Item currently shown on the character, and when it started being shown.
+    pub photo_shown: Option<(u32, Instant)>,
+    /// Last item worn or bought through the studio (shown when no preview is active).
+    pub photo_worn_item: Option<u32>,
+    /// Items whose photo was requested this session (captured at most once unless retaken).
+    pub photo_attempted: std::collections::HashSet<u32>,
+    /// Items waiting for a photo, oldest first.
+    pub photo_queue: std::collections::VecDeque<u32>,
+    /// Item photo currently being captured.
+    pub photo_inflight: Option<(u32, Instant)>,
+    pub photo_last_capture: Option<Instant>,
+    pub last_scroll_input: Option<Instant>,
+    /// Right-click / controller item menu: (item id, anchor x, anchor y).
+    pub item_menu: Option<(u32, i32, i32)>,
+    /// Items explicitly asked to be retaken, even if a photo already exists.
+    pub photo_retake: std::collections::HashSet<u32>,
     pub last_panel_x1: i32,
     pub open_key_was_down: bool,
     pub report_key_was_down: bool,
@@ -311,6 +328,15 @@ impl BodySorStudio {
             smooth_scroll_px: 0.0,
             smooth_scroll_target: 0.0,
             smooth_scroll_last: None,
+            photo_shown: None,
+            photo_worn_item: None,
+            photo_attempted: std::collections::HashSet::new(),
+            photo_queue: std::collections::VecDeque::new(),
+            photo_inflight: None,
+            photo_last_capture: None,
+            last_scroll_input: None,
+            item_menu: None,
+            photo_retake: std::collections::HashSet::new(),
             last_panel_x1: 860,
             open_key_was_down: false,
             report_key_was_down: false,
@@ -353,6 +379,127 @@ impl BodySorStudio {
         self.cam_pitch = 0.0;
         self.push_camera();
     }
+
+    /// Focus code for an item's category: 0 full, 1 head, 2 face, 3 torso, 4 hands, 5 legs, 6 feet.
+    pub fn item_focus_code(&self, item_id: u32) -> u8 {
+        let Some(item) = self.catalog.get(item_id) else { return 0 };
+        let key = self
+            .catalog
+            .categories
+            .iter()
+            .find(|c| c.index == item.cat)
+            .map(|c| c.key.as_str())
+            .unwrap_or("");
+        match CameraFocus::for_category_key(key) {
+            CameraFocus::Head => 1,
+            CameraFocus::Face => 2,
+            CameraFocus::Torso => 3,
+            CameraFocus::Hands => 4,
+            CameraFocus::Legs => 5,
+            CameraFocus::Feet => 6,
+            CameraFocus::Auto | CameraFocus::FullBody => 0,
+        }
+    }
+
+    /// Queues a fresh photo of one item (Retake photo). The old photo stays until the new one is saved.
+    pub fn request_item_photo_retake(&mut self, item_id: u32) {
+        self.photo_attempted.remove(&item_id);
+        self.photo_retake.insert(item_id);
+        if !self.photo_queue.contains(&item_id) {
+            self.photo_queue.push_front(item_id);
+        }
+        self.photo_shown = Some((item_id, Instant::now() - Duration::from_millis(600)));
+        self.toast("Retaking item photo when it is shown on your character...", false);
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Background item photo scheduler: debounced, at most one capture per second, skipped when unsafe.
+    pub fn tick_item_photos(&mut self, now: Instant) {
+        // Completed captures.
+        // (done notifications are drained by the outfit thumbnail handler; see photo_done)
+        if let Some((id, at)) = self.photo_inflight
+            && now.duration_since(at) > Duration::from_secs(5)
+        {
+            // Capture never reported back; allow a later retry.
+            self.photo_inflight = None;
+            self.photo_attempted.remove(&id);
+        }
+
+        // Which single item is on the character right now?
+        let shown: Option<u32> = if let Some(t) = self.preview.active() {
+            if t.items.len() == 1 { Some(t.items[0]) } else { None }
+        } else {
+            self.photo_worn_item.filter(|id| self.state.active_profile().is_equipped(*id))
+        };
+        match (shown, self.photo_shown) {
+            (Some(id), Some((cur, _))) if cur == id => {}
+            (Some(id), _) => self.photo_shown = Some((id, now)),
+            (None, _) => self.photo_shown = None,
+        }
+
+        if !self.state.settings.save_item_photos {
+            return;
+        }
+        if let Some((id, since)) = self.photo_shown
+            && now.duration_since(since) >= Duration::from_millis(600)
+            && !self.photo_attempted.contains(&id)
+            && !self.photo_queue.contains(&id)
+        {
+            self.item_thumbs.request_disk(id);
+            // Wait until the background check knows whether a photo already exists.
+            if self.item_thumbs.photo_state(id) == Some(false) || (self.photo_retake.contains(&id) && self.item_thumbs.photo_state(id).is_some()) {
+                self.photo_attempted.insert(id);
+                self.photo_retake.remove(&id);
+                self.photo_queue.push_back(id);
+            } else if self.item_thumbs.photo_state(id) == Some(true) {
+                self.photo_attempted.insert(id);
+            }
+        }
+
+        if self.photo_inflight.is_some() || self.photo_queue.is_empty() {
+            return;
+        }
+        if let Some(last) = self.photo_last_capture
+            && now.duration_since(last) < Duration::from_secs(1)
+        {
+            return;
+        }
+        // Skip while the user is actively scrolling, and while a modal or dropdown covers the view.
+        let scrolling = self
+            .last_scroll_input
+            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(450))
+            || (self.smooth_scroll_target - self.smooth_scroll_px).abs() > 0.5;
+        if scrolling || self.modal != ModalKind::None || self.category_menu_open || self.item_menu.is_some() {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            let snap = bodysor_bridge::snapshot();
+            if !snap.game_connected || snap.unsafe_moment || snap.clothing_busy || !snap.camera_settled {
+                return;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            // Previews are rendered offline; nothing to capture.
+            return;
+        }
+        #[allow(unreachable_code)]
+        {
+            let Some(id) = self.photo_queue.pop_front() else { return };
+            // Only photograph an item that is still the one on the character.
+            if self.photo_shown.map(|(s, _)| s) != Some(id) {
+                self.photo_attempted.remove(&id);
+                return;
+            }
+            let focus = self.item_focus_code(id);
+            let close_up = !matches!(self.cam_focus, CameraFocus::Auto | CameraFocus::FullBody);
+            crate::knobs::ask_bodysor_item_photo(id, crate::bodysor_thumbs::item_thumb_path(id), focus, close_up);
+            self.photo_inflight = Some((id, now));
+            self.photo_last_capture = Some(now);
+        }
+    }
+
     pub fn tick_runtime(&mut self) {
         if let Some(note) = self.startup_note.take() {
             self.toast(note, true);
@@ -380,7 +527,26 @@ impl BodySorStudio {
         }
         let done_thumbs = crate::knobs::take_bodysor_thumb_done();
         if !done_thumbs.is_empty() {
+            for tid in &done_thumbs {
+                if let Some(rest) = tid.strip_prefix("item:") {
+                    if let Ok(id) = rest.parse::<u32>() {
+                        self.item_thumbs.invalidate_disk(id);
+                        if self.photo_inflight.is_some_and(|(p, _)| p == id) {
+                            self.photo_inflight = None;
+                        }
+                    }
+                } else if let Some(rest) = tid.strip_prefix("itemfail:") {
+                    if let Ok(id) = rest.parse::<u32>() {
+                        if self.photo_inflight.is_some_and(|(p, _)| p == id) {
+                            self.photo_inflight = None;
+                        }
+                    }
+                }
+            }
             for tid in done_thumbs {
+                if tid.starts_with("item:") || tid.starts_with("itemfail:") {
+                    continue;
+                }
                 self.thumb_cache.remove(&tid);
                 if self.restore_preview_on_thumb.as_deref() == Some(tid.as_str()) {
                     self.restore_preview_on_thumb = None;
@@ -437,6 +603,7 @@ impl BodySorStudio {
             );
         }
 
+        self.tick_item_photos(now);
         if self.item_thumbs.poll_background() {
             self.version = self.version.wrapping_add(1);
         }
@@ -618,6 +785,22 @@ impl BodySorStudio {
         let now = Instant::now();
         let pad_bits = pads.buttons();
         let pad_edge = pad_bits & !self.pad_prev;
+        if (pad_edge & 0x0040) != 0
+            && self.modal == ModalKind::None
+            && matches!(self.tab, MainTab::Wardrobe | MainTab::Store | MainTab::Hairstyles | MainTab::Makeup | MainTab::Accessories | MainTab::FaceDetails)
+        {
+            if self.item_menu.is_some() {
+                self.item_menu = None;
+            } else {
+                let items = self.filtered_items_cached();
+                if let Some(&id) = items.get(self.item_cursor) {
+                    let row = self.hits.iter().find(|h| h.action == HitAction::SelectItemRow(self.item_cursor));
+                    let (ax, ay) = row.map_or((self.last_panel_x1 / 2, 300), |h| (h.x0 + (h.x1 - h.x0) / 2, h.y1));
+                    self.item_menu = Some((id, ax, ay));
+                }
+            }
+            self.version = self.version.wrapping_add(1);
+        }
         self.pad_prev = pad_bits;
 
         // Point #4: Gate ALL input on game window focus.
@@ -750,6 +933,12 @@ impl BodySorStudio {
         let lmb = knobs::ll_button(0).unwrap_or_else(|| crate::poll::down(0x01));
         if on_title && lmb && !self.mouse_was_down {
             let (mx, my) = self.last_mouse;
+            if self.item_menu.is_some()
+                && !self.hits.iter().any(|h| matches!(h.action, HitAction::RetakeItemPhoto(_)) && h.contains(mx, my))
+            {
+                self.item_menu = None;
+                self.version = self.version.wrapping_add(1);
+            }
             if let Some(hi) = self.hits.iter().rposition(|h| h.contains(mx, my)) {
                 let act = self.hits[hi].action.clone();
                 self.pressed_hit = Some(hi);
@@ -768,7 +957,26 @@ impl BodySorStudio {
 
         // Camera look via Right Mouse Button drag (never conflicts with left-click menu UI).
         let rmb = knobs::ll_button(1).unwrap_or_else(|| crate::poll::down(0x02));
-        if on_title && rmb {
+        if on_title && rmb && !self.rmb_was_down && self.modal == ModalKind::None {
+            let (mx, my) = self.last_mouse;
+            if mx <= self.last_panel_x1 {
+                let row = self.hits.iter().rev().find_map(|h| match h.action {
+                    HitAction::SelectItemRow(idx) if h.contains(mx, my) => Some(idx),
+                    _ => None,
+                });
+                if let Some(idx) = row {
+                    let items = self.filtered_items_cached();
+                    if let Some(&id) = items.get(idx) {
+                        self.item_cursor = idx;
+                        self.item_menu = Some((id, mx, my));
+                        self.version = self.version.wrapping_add(1);
+                    }
+                } else if self.item_menu.take().is_some() {
+                    self.version = self.version.wrapping_add(1);
+                }
+            }
+        }
+        if on_title && rmb && self.last_mouse.0 > self.last_panel_x1 {
             let (mx, my) = self.last_mouse;
             if self.rmb_was_down {
                 let dx = mx - self.rmb_last_pos.0;
@@ -805,6 +1013,7 @@ impl BodySorStudio {
                 self.push_camera();
             } else {
                 let delta = if wheel > 0 { 2 } else { -2 };
+                self.last_scroll_input = Some(Instant::now());
                 if self.apply_wheel_to_active_list(delta) {
                     self.version = self.version.wrapping_add(1);
                 }
@@ -1064,6 +1273,9 @@ impl BodySorStudio {
         {
             if self.modal != ModalKind::None {
                 self.execute_hit(HitAction::CloseModal);
+            } else if self.item_menu.is_some() {
+                self.item_menu = None;
+                self.version = self.version.wrapping_add(1);
             } else if self.category_menu_open {
                 self.category_menu_open = false;
                 self.version = self.version.wrapping_add(1);
@@ -1360,6 +1572,23 @@ impl BodySorStudio {
 
         if self.category_menu_open {
             self.paint_category_menu(&mut cv, fonts);
+        }
+        if let Some((id, ax, ay)) = self.item_menu {
+            let s = fonts.scale;
+            let mw = sc(170.0, s);
+            let mh = sc(44.0, s);
+            let x = ax.min(self.last_panel_x1 - mw - sc(8.0, s)).max(sc(8.0, s));
+            let y = ay.min(height as i32 - mh - sc(8.0, s)).max(sc(8.0, s));
+            draw_neon_border(&mut cv, x, y, mw, mh, sc(10.0, s) as f32, s, false);
+            fill_round(&mut cv, x, y, mw, mh, sc(10.0, s) as f32, BG_CARD);
+            stroke_round(&mut cv, x, y, mw, mh, sc(10.0, s) as f32, 1.0, RED);
+            let (mx, my) = self.last_mouse;
+            let hov = mx >= x && mx < x + mw && my >= y && my < y + mh;
+            if hov {
+                fill_round(&mut cv, x + sc(4.0, s), y + sc(4.0, s), mw - sc(8.0, s), mh - sc(8.0, s), sc(8.0, s) as f32, BG_HOVER);
+            }
+            cv.text(&fonts.body, x + sc(16.0, s), baseline_center(y, mh, &fonts.body), "Retake photo", TEXT_PRI);
+            self.hits.push(HitBox { x0: x, y0: y, x1: x + mw, y1: y + mh, action: HitAction::RetakeItemPhoto(id) });
         }
 
         // Floating camera bar over the lower character area.

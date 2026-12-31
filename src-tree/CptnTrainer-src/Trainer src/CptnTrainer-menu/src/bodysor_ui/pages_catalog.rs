@@ -541,7 +541,7 @@ impl BodySorStudio {
             let detail = item_detail(&item.variant, cat_name, self.category_idx == 0);
 
             // Crisp 38x38 dark rounded item thumbnail tile on the left
-            let tsz = sc(38.0, s);
+            let tsz = sc(36.0, s);
             let tx = x + sc(16.0, s);
             let ty = ry + (row_h - tsz) / 2;
             let trad = sc(8.0, s) as f32;

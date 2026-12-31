@@ -36,6 +36,7 @@
 //! Copyright (c) 2026 CptnMath
 //! ============================================================================
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -586,11 +587,39 @@ pub fn take_thumbnail() -> Option<ThumbAsk> {
 
 /// A bodySOR outfit thumbnail asked for: `(outfit_id, destination_path)`.
 static BODYSOR_THUMB_ASKED: Mutex<Option<(String, PathBuf)>> = Mutex::new(None);
+/// Item photo requests: (item id, destination, focus code, close-up camera).
+static BODYSOR_ITEM_PHOTO_ASKED: Mutex<VecDeque<(u32, PathBuf, u8, bool)>> = Mutex::new(VecDeque::new());
 static BODYSOR_THUMB_DONE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 pub fn ask_bodysor_thumb(outfit_id: String, path: PathBuf) {
     *BODYSOR_THUMB_ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some((outfit_id, path));
     set_work(BODYSOR_THUMB, true);
+}
+
+/// Queues an item photo. The overlay captures the game window only (never hides the menu).
+pub fn ask_bodysor_item_photo(item_id: u32, path: PathBuf, focus: u8, close_up: bool) {
+    BODYSOR_ITEM_PHOTO_ASKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back((item_id, path, focus, close_up));
+    set_work(BODYSOR_THUMB, true);
+}
+
+pub fn bodysor_thumb_pending() -> bool {
+    let outfit = BODYSOR_THUMB_ASKED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    let items = !BODYSOR_ITEM_PHOTO_ASKED.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    outfit || items
+}
+
+pub fn set_bodysor_thumb_work() {
+    set_work(BODYSOR_THUMB, true);
+}
+
+pub fn take_bodysor_item_photo() -> Option<(u32, PathBuf, u8, bool)> {
+    BODYSOR_ITEM_PHOTO_ASKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop_front()
 }
 
 pub fn take_bodysor_thumb() -> Option<(String, PathBuf)> {

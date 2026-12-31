@@ -126,6 +126,10 @@ pub struct PreviewCamState {
     pub smooth_yaw_deg: Option<f32>,
     pub smooth_pitch_deg: Option<f32>,
     pub smooth_cam_z_off: Option<f32>,
+    /// True once the focus transition has finished (smoothed values reached their targets).
+    pub settled: bool,
+    /// True when the camera is rendering a scripted preview view.
+    pub rendering: bool,
 }
 
 impl Default for PreviewCamState {
@@ -144,6 +148,8 @@ impl Default for PreviewCamState {
             smooth_yaw_deg: None,
             smooth_pitch_deg: None,
             smooth_cam_z_off: None,
+            settled: false,
+            rendering: false,
         }
     }
 }
@@ -158,6 +164,8 @@ impl PreviewCamState {
         F: FnMut(u64, &[u64]) -> Result<[u64; 4], String>,
     {
         if !self.active || ped_ref[0] == 0 {
+            self.settled = false;
+            self.rendering = false;
             if self.cam_handle >= 0 {
                 unsafe { self.destroy(call) };
             }
@@ -351,6 +359,23 @@ impl PreviewCamState {
 
         // Re-assert rendering if the game's own idle camera tried to take over.
         let rendering = call(IS_CAM_RENDERING, &[pack_cam(h)]).is_ok_and(|r| r[0] & 0xff != 0);
+        self.rendering = rendering;
+        let yaw_err = {
+            let mut d = (target_yaw_deg - yaw_deg_s) % 360.0;
+            if d > 180.0 { d -= 360.0; }
+            if d < -180.0 { d += 360.0; }
+            d.abs()
+        };
+        let anchor_err = ((raw_anchor[0] - anchor[0]).powi(2)
+            + (raw_anchor[1] - anchor[1]).powi(2)
+            + (raw_anchor[2] - anchor[2]).powi(2))
+        .sqrt();
+        self.settled = rendering
+            && (dist - target_dist).abs() < 0.015
+            && (fov_deg - target_fov).abs() < 0.3
+            && yaw_err < 0.8
+            && (pitch_deg_s - target_pitch_deg).abs() < 0.8
+            && anchor_err < 0.02;
         if !rendering {
             let _ = call(SET_CAM_ACTIVE, &[pack_cam(h), 1]);
             let _ = call(RENDER_SCRIPT_CAMS, &[1, 0, 0, 1, 0, 0]);

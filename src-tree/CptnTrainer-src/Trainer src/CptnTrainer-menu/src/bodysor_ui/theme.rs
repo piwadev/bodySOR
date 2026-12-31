@@ -96,6 +96,11 @@ pub enum HitAction {
     BuyAllPrompt(u8),
     ToggleForceOutfit,
     ToggleDressAnimation,
+    ToggleSaveItemPhotos,
+    ClearItemPhotos,
+    OpenItemMenu(u32),
+    RetakeItemPhoto(u32),
+    CloseItemMenu,
     RetryWardrobeSync,
     OpenImportOutfitModal,
     ShareCustomOutfit(String),
@@ -698,7 +703,7 @@ pub fn tab_display_label(tab: MainTab) -> &'static str {
 /// Lightweight red neon glow border using 4 concentric alpha-stepped rounded strokes (no blur cost).
 pub fn draw_neon_border(cv: &mut Canvas, x: i32, y: i32, w: i32, h: i32, radius: f32, s: f32, strong: bool) {
     let rings: &[(f32, u8)] = if strong {
-        &[(4.0, 22), (2.5, 48), (1.2, 105)]
+        &[(6.0, 16), (4.0, 30), (2.5, 60), (1.2, 125)]
     } else {
         &[(3.0, 18), (1.5, 44)]
     };
@@ -706,7 +711,7 @@ pub fn draw_neon_border(cv: &mut Canvas, x: i32, y: i32, w: i32, h: i32, radius:
         let e = sc(off, s).max(1);
         stroke_round(cv, x - e, y - e, w + e * 2, h + e * 2, radius + e as f32, (1.4 * s).max(1.0), [214, 34, 54, alpha]);
     }
-    stroke_round(cv, x, y, w, h, radius, (1.35 * s).max(1.1), [228, 46, 66, if strong { 225 } else { 195 }]);
+    stroke_round(cv, x, y, w, h, radius, (1.35 * s).max(1.1), [232, 50, 70, if strong { 240 } else { 195 }]);
 }
 
 /// Crisp 1.4px vector shopping cart icon for Buy buttons.

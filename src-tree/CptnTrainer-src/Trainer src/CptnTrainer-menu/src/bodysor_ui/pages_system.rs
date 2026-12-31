@@ -237,6 +237,20 @@ impl BodySorStudio {
                 HitAction::ToggleDressAnimation,
             ),
             (
+                "Save item photos while browsing",
+                "Save a photo of each piece shown on your character and use it in lists.".into(),
+                if self.state.settings.save_item_photos { "ON".into() } else { "OFF".into() },
+                self.state.settings.save_item_photos,
+                HitAction::ToggleSaveItemPhotos,
+            ),
+            (
+                "Clear item photos",
+                "Delete all saved item photos. Lists go back to the simple pictures.".into(),
+                "Clear".into(),
+                false,
+                HitAction::ClearItemPhotos,
+            ),
+            (
                 "In-game wardrobe sync",
                 sync_desc,
                 if failed_n > 0 { "Retry failed".into() } else { "Sync now".into() },
@@ -282,7 +296,7 @@ impl BodySorStudio {
             if i > 0 {
                 fill_rect(cv, x, ry, w, 1, HAIRLINE);
             }
-            let is_toggle = matches!(act, HitAction::TogglePreviewWhileBrowsing | HitAction::ToggleFreeMode | HitAction::ToggleForceOutfit | HitAction::ToggleDressAnimation);
+            let is_toggle = matches!(act, HitAction::TogglePreviewWhileBrowsing | HitAction::ToggleFreeMode | HitAction::ToggleForceOutfit | HitAction::ToggleDressAnimation | HitAction::ToggleSaveItemPhotos);
             let bw = if is_toggle { sc(40.0, s) } else { (fonts.small.measure(&btn_lbl) as i32 + sc(28.0, s)).max(sc(96.0, s)) };
             let bh = if is_toggle { sc(22.0, s) } else { sc(34.0, s) };
             let bx = x + w - bw;
