@@ -1,5 +1,15 @@
 # bodySOR Changelog
 
+## v0.10 - 2026-12-31
+
+### Fixed
+- Fixed the bodySOR loader opening as a blank or invisible window on Windows. The loader now writes a startup log to %LOCALAPPDATA%\bodySOR\loader.log, falls back to a standard window if rounded corners or custom fonts fail, and shows an error dialog instead of closing silently.
+- Separated bodySOR completely from viseSOR so both mods install, update, uninstall, and run side by side without overwriting or interfering with each other.
+- bodySOR now uses its own dedicated version.dll proxy (leaving winmm.dll for viseSOR) and chain-loads any existing mod's version.dll via version.orig.dll instead of replacing it.
+- Stopped disabling plugins/vise-menu.asi on install and automatically restores it if an older version moved it aside.
+- Input blocking now only applies while the bodySOR menu is open and the game window is in the foreground, and leaves other mods' function-key hotkeys (such as F8 for viseSOR) untouched.
+- Added a list of detected other mods and loaders to the loader debug report.
+
 ## v0.09 - 2026-12-31
 
 ### Changed

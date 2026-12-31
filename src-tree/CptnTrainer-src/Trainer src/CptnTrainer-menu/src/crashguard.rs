@@ -43,11 +43,11 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 }
 
 fn last_file() -> PathBuf {
-    crate::settings::dir().join("viseSOR-lastaction.txt")
+    crate::settings::dir().join("bodySOR-lastaction.txt")
 }
 
 fn quarantine_file() -> PathBuf {
-    crate::settings::dir().join("viseSOR-quarantine.txt")
+    crate::settings::dir().join("bodySOR-quarantine.txt")
 }
 
 fn save(list: &BTreeSet<String>) {

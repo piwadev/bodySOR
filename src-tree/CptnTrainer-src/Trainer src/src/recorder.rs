@@ -136,7 +136,7 @@ fn session() -> Result<String, String> {
     let (x, y, sw, sh) = screen_area(rect);
     let (tw, th) = target_size(sw, sh);
     let fps = fps();
-    let path = knobs::screenshot_folder().join(format!("viseSOR-{}.avi", stamp()));
+    let path = knobs::screenshot_folder().join(format!("bodySOR-{}.avi", stamp()));
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }

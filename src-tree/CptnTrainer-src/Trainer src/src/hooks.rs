@@ -79,7 +79,10 @@ fn key_hold_set(vk: i32, down: bool) {
 }
 fn is_blockable_game_key(vk: i32) -> bool {
     if !(0x08..=0xFE).contains(&vk) { return false; }
-    if matches!(vk, 0x12 | 0x2C | 0x5B | 0x5C | 0x5F | 0xA4 | 0xA5 | 0xAD..=0xB7) { return false; }
+    // Never swallow system keys or other mods' F-key / Insert / Home hotkeys (e.g. viseSOR F8).
+    if matches!(vk, 0x12 | 0x24 | 0x2C | 0x2D | 0x5B | 0x5C | 0x5F | 0x70..=0x7B | 0xA4 | 0xA5 | 0xAD..=0xB7) {
+        return false;
+    }
     let ll = cptn_trainer_menu::knobs::ll_key;
     let alt = ll(0x12) || ll(0xA4) || ll(0xA5);
     if alt && matches!(vk, 0x09 | 0x1B | 0x73) { return false; }
@@ -1121,7 +1124,10 @@ fn emote_owns_pad() -> bool {
 }
 
 fn menu_key_blocked(vk: i32) -> bool {
-    // bodySOR standalone: never intercept viseSOR's emote wheel or locker keys.
+    // bodySOR standalone: only block input while our menu is open AND the game is in the foreground.
+    if !foreground_is_here() {
+        return false;
+    }
     if cptn_trainer_menu::knobs::typing() && typing_key(vk) {
         return true;
     }
@@ -1129,7 +1135,7 @@ fn menu_key_blocked(vk: i32) -> bool {
         return false;
     }
     let ll = cptn_trainer_menu::knobs::ll_key;
-    let full = cptn_trainer_menu::knobs::block_game_input() && foreground_is_here();
+    let full = cptn_trainer_menu::knobs::block_game_input();
     let win = ll(0x5B) || ll(0x5C);
     let ctrl = ll(0x11) || ctrl_really_down();
     let shift = ll(0x10);

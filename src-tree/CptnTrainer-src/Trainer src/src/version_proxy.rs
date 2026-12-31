@@ -61,6 +61,37 @@ const EXPORTS: [&str; 17] = [
 /// The real dll's module handle: `System32\version.dll` by absolute
 /// path, loaded once. 0 when it cannot be had — the forwarders then
 /// answer failure values rather than crash the host.
+fn sibling_orig_path() -> Option<Vec<u16>> {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleFileNameW, GetModuleHandleExW,
+    };
+    let mut me = std::ptr::null_mut();
+    let ok = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            real_module as *const u16,
+            &mut me,
+        )
+    };
+    if ok == 0 || me.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 1024];
+    let len = unsafe { GetModuleFileNameW(me, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 || len >= buf.len() {
+        return None;
+    }
+    let s = String::from_utf16_lossy(&buf[..len]);
+    let dir = std::path::Path::new(&s).parent()?;
+    let orig = dir.join("version.orig.dll");
+    if orig.is_file() {
+        Some(orig.as_os_str().to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect())
+    } else {
+        None
+    }
+}
+
 fn real_module() -> usize {
     use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
@@ -68,20 +99,23 @@ fn real_module() -> usize {
     if cached != 0 {
         return cached;
     }
-    // System32\version.dll as a wide string.
-    let mut dir = [0u16; 260];
-    // SAFETY: `dir` is room for the system's directory path.
-    let len = unsafe { GetSystemDirectoryW(dir.as_mut_ptr(), dir.len() as u32) } as usize;
-    if len == 0 || len >= dir.len() {
-        return 0;
+    // Chain-load an existing mod's version.dll backed up as version.orig.dll first.
+    let mut module = std::ptr::null_mut();
+    if let Some(orig) = sibling_orig_path() {
+        module = unsafe { LoadLibraryW(orig.as_ptr()) };
     }
-    let mut path = dir[..len].to_vec();
-    for c in "\\version.dll\0".encode_utf16() {
-        path.push(c);
+    if module.is_null() {
+        let mut dir = [0u16; 260];
+        let len = unsafe { GetSystemDirectoryW(dir.as_mut_ptr(), dir.len() as u32) } as usize;
+        if len == 0 || len >= dir.len() {
+            return 0;
+        }
+        let mut path = dir[..len].to_vec();
+        for c in "\\version.dll\0".encode_utf16() {
+            path.push(c);
+        }
+        module = unsafe { LoadLibraryW(path.as_ptr()) };
     }
-    // SAFETY: a full absolute path — never the bare name, which this
-    // very module answers to now.
-    let module = unsafe { LoadLibraryW(path.as_ptr()) };
     if module.is_null() {
         return 0;
     }

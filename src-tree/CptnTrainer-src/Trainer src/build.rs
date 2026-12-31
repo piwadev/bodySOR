@@ -13,6 +13,7 @@
 //! true names, through the linker's rename form.
 
 fn main() {
+    println!("cargo:rustc-link-arg=/export:bodysor_mod_id");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
         || std::env::var_os("CARGO_FEATURE_WINMAC_NATIVE").is_some()
     {

@@ -507,6 +507,26 @@ unsafe extern "system" {
     ) -> isize;
 }
 
+static INTER_LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PAINT_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn loader_log(msg: &str) {
+    let dir = crate::log_path()
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::env::temp_dir().join("bodySOR"));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("loader.log");
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        use std::io::Write;
+        let _ = writeln!(f, "[{ts}] {msg}");
+    }
+}
+
 fn load_fonts() {
     FONT_READY.call_once(|| {
         const FONTS: [&[u8]; 3] = [
@@ -514,27 +534,60 @@ fn load_fonts() {
             include_bytes!("fonts/Inter-Medium.ttf"),
             include_bytes!("fonts/Inter-SemiBold.ttf"),
         ];
+        let mut loaded = 0u32;
         unsafe {
             for f in FONTS {
                 let mut n = 0u32;
-                AddFontMemResourceEx(f.as_ptr() as *const _, f.len() as u32, null_mut(), &mut n);
+                let h = AddFontMemResourceEx(f.as_ptr() as *const _, f.len() as u32, null_mut(), &mut n);
+                if h != 0 && n > 0 {
+                    loaded += 1;
+                }
             }
         }
+        INTER_LOADED.store(loaded == 3, std::sync::atomic::Ordering::Relaxed);
+        loader_log(&format!("fonts: loaded {loaded}/3 Inter faces (fallback={})", loaded != 3));
     });
 }
 
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn SetProcessDPIAware() -> i32;
-    fn GetDpiForWindow(hwnd: HWND) -> u32;
+fn set_dpi_aware_dynamic() {
+    unsafe {
+        let user32 = GetModuleHandleW(wide("user32.dll").as_ptr());
+        if !user32.is_null() {
+            let p = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                user32,
+                b"SetProcessDPIAware\0".as_ptr(),
+            );
+            if let Some(f) = p {
+                let func: unsafe extern "system" fn() -> i32 = std::mem::transmute(f);
+                let _ = func();
+            }
+        }
+    }
+}
+
+fn get_dpi_for_window_dynamic(hwnd: HWND) -> u32 {
+    if hwnd.is_null() {
+        return 0;
+    }
+    unsafe {
+        let user32 = GetModuleHandleW(wide("user32.dll").as_ptr());
+        if !user32.is_null() {
+            let p = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                user32,
+                b"GetDpiForWindow\0".as_ptr(),
+            );
+            if let Some(f) = p {
+                let func: unsafe extern "system" fn(HWND) -> u32 = std::mem::transmute(f);
+                return func(hwnd);
+            }
+        }
+    }
+    0
 }
 
 fn dpi_scale(hwnd: HWND) -> f32 {
     unsafe {
-        let mut dpi = 0u32;
-        if !hwnd.is_null() {
-            dpi = GetDpiForWindow(hwnd);
-        }
+        let mut dpi = get_dpi_for_window_dynamic(hwnd);
         if dpi == 0 {
             let dc = gdi::GetDC(null_mut());
             if !dc.is_null() {
@@ -552,11 +605,17 @@ fn dpi_scale(hwnd: HWND) -> f32 {
 fn apply_round_region(hwnd: HWND, scale: f32) {
     unsafe {
         let mut rc: RECT = std::mem::zeroed();
-        GetClientRect(hwnd, &mut rc);
+        if GetClientRect(hwnd, &mut rc) == 0 || rc.right <= 0 || rc.bottom <= 0 {
+            loader_log("apply_round_region: skipped (empty client rect)");
+            return;
+        }
         let r = px(scale, 16).max(8);
         let rgn = gdi::CreateRoundRectRgn(0, 0, rc.right + 1, rc.bottom + 1, r * 2, r * 2);
         if !rgn.is_null() {
-            gdi::SetWindowRgn(hwnd, rgn, 1);
+            if gdi::SetWindowRgn(hwnd, rgn, 1) == 0 {
+                DeleteObject(rgn as HGDIOBJ);
+                loader_log("apply_round_region: SetWindowRgn failed, continuing with rectangular window");
+            }
         }
     }
 }
@@ -685,12 +744,13 @@ fn primary_label(app: &App) -> &'static str {
 // ---------------------------------------------------------------------
 
 pub fn run() {
+    loader_log(&format!("startup: bodySOR Loader {} (build {})", update::VERSION, update::BUILD_ID));
     update::cleanup();
     load_fonts();
     unsafe {
-        SetProcessDPIAware();
+        set_dpi_aware_dynamic();
         let instance = GetModuleHandleW(null_mut());
-        let class_name = wide("bodySOR_Loader_v2");
+        let class_name = wide("bodySOR_Loader_v3");
         let wc = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW,
             lpfnWndProc: Some(wndproc),
@@ -703,26 +763,40 @@ pub fn run() {
             lpszMenuName: null_mut(),
             lpszClassName: class_name.as_ptr(),
         };
-        RegisterClassW(&wc);
+        let mut atom = RegisterClassW(&wc);
+        if atom == 0 {
+            let err = windows_sys::Win32::Foundation::GetLastError();
+            loader_log(&format!("RegisterClassW (CS_DROPSHADOW) failed err={err}, retrying plain class"));
+            let wc_plain = WNDCLASSW { style: CS_HREDRAW | CS_VREDRAW, ..wc };
+            atom = RegisterClassW(&wc_plain);
+            if atom == 0 {
+                let err2 = windows_sys::Win32::Foundation::GetLastError();
+                loader_log(&format!("RegisterClassW plain failed err={err2}"));
+            }
+        }
 
         let scale = dpi_scale(null_mut());
         let win_w = px(scale, W);
         let win_h = px(scale, H);
-        let sx = (GetSystemMetrics(SM_CXSCREEN) - win_w) / 2;
-        let sy = (GetSystemMetrics(SM_CYSCREEN) - win_h) / 2;
+        let screen_w = GetSystemMetrics(SM_CXSCREEN).max(win_w);
+        let screen_h = GetSystemMetrics(SM_CYSCREEN).max(win_h);
+        let sx = ((screen_w - win_w) / 2).clamp(0, (screen_w - win_w).max(0));
+        let sy = ((screen_h - win_h) / 2).clamp(0, (screen_h - win_h).max(0));
         let style = WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN;
+        loader_log(&format!("window: scale={scale:.2} size={win_w}x{win_h} pos=({sx},{sy})"));
 
         let mut app = Box::new(base_app(scale));
         let dir = app.install_dir.clone();
         let outdated = app.outdated;
 
-        let hwnd = CreateWindowExW(
+        let mut borderless = true;
+        let mut hwnd = CreateWindowExW(
             WS_EX_APPWINDOW,
             class_name.as_ptr(),
             wide("bodySOR").as_ptr(),
             style,
-            sx.max(0),
-            sy.max(0),
+            sx,
+            sy,
             win_w,
             win_h,
             null_mut(),
@@ -731,8 +805,32 @@ pub fn run() {
             null_mut(),
         );
         if hwnd.is_null() {
+            let err = windows_sys::Win32::Foundation::GetLastError();
+            loader_log(&format!("CreateWindowExW borderless failed err={err}, falling back to plain window"));
+            borderless = false;
+            hwnd = CreateWindowExW(
+                WS_EX_APPWINDOW,
+                class_name.as_ptr(),
+                wide("bodySOR").as_ptr(),
+                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                sx,
+                sy,
+                win_w,
+                win_h,
+                null_mut(),
+                null_mut(),
+                instance,
+                null_mut(),
+            );
+        }
+        if hwnd.is_null() {
+            let err = windows_sys::Win32::Foundation::GetLastError();
+            let msg = format!("bodySOR Loader could not create its window (Win32 error {err}).");
+            loader_log(&msg);
+            MessageBoxW(null_mut(), wide(&msg).as_ptr(), wide("bodySOR Error").as_ptr(), MB_OK | MB_ICONERROR);
             return;
         }
+        loader_log(&format!("CreateWindowExW ok hwnd={hwnd:?} borderless={borderless}"));
         app.hwnd = hwnd;
         let real = dpi_scale(hwnd);
         if (real - app.scale).abs() > 0.01 {
@@ -747,7 +845,9 @@ pub fn run() {
                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
-        apply_round_region(hwnd, app.scale);
+        if borderless {
+            apply_round_region(hwnd, app.scale);
+        }
         app.game = detect_game();
         app.game_checked = Some(std::time::Instant::now());
 
@@ -762,7 +862,9 @@ pub fn run() {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
         SetTimer(hwnd, TIMER_POLL, 500, None);
         ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
         UpdateWindow(hwnd);
+        loader_log("window shown, entering message loop");
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -1256,10 +1358,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             GetClientRect(hwnd, &mut client);
             let w = (client.right - client.left).max(1);
             let h = (client.bottom - client.top).max(1);
-            if let Some((mem, bmp, _bits)) = paint_to_dib(dc, w, h, app.scale, app) {
-                gdi::BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+            if let Some((mem, bmp, old_bmp, _bits)) = paint_to_dib(dc, w, h, app.scale, app) {
+                let ok = gdi::BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+                if !PAINT_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    loader_log(&format!("first WM_PAINT: {w}x{h} BitBlt={ok}"));
+                }
+                SelectObject(mem, old_bmp);
                 DeleteObject(bmp as HGDIOBJ);
                 DeleteDC(mem);
+            } else if !PAINT_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                loader_log(&format!("first WM_PAINT: paint_to_dib failed for {w}x{h}"));
             }
             EndPaint(hwnd, &ps);
             0
@@ -1597,7 +1705,7 @@ unsafe fn paint_to_dib(
     h: i32,
     s: f32,
     app: &App,
-) -> Option<(HDC, gdi::HBITMAP, *mut u8)> {
+) -> Option<(HDC, gdi::HBITMAP, HGDIOBJ, *mut u8)> {
     load_fonts();
     let mem = CreateCompatibleDC(ref_dc);
     if mem.is_null() {
@@ -1835,8 +1943,9 @@ unsafe fn paint_to_dib(
             }
         }
     }
-    SelectObject(mem, old_bmp);
-    Some((mem, bmp, bits as *mut u8))
+    // Keep `bmp` selected in `mem` so callers can BitBlt from `mem`;
+    // caller restores `old_bmp` before deleting `bmp` and `mem`.
+    Some((mem, bmp, old_bmp, bits as *mut u8))
 }
 
 fn focus_rect(app: &App, f: Hover) -> Option<(i32, i32, i32, i32, f32)> {
@@ -1967,6 +2076,11 @@ enum Align {
 }
 
 unsafe fn make_font(size: i32, weight: i32) -> HGDIOBJ {
+    let face = if INTER_LOADED.load(std::sync::atomic::Ordering::Relaxed) {
+        "Inter"
+    } else {
+        "Segoe UI"
+    };
     CreateFontW(
         -size,
         0,
@@ -1981,7 +2095,7 @@ unsafe fn make_font(size: i32, weight: i32) -> HGDIOBJ {
         0,
         5,
         0,
-        wide("Inter").as_ptr(),
+        wide(face).as_ptr(),
     ) as HGDIOBJ
 }
 
@@ -2435,6 +2549,9 @@ unsafe fn save_loader_debug_report(hwnd: HWND, app: &mut App) {
     ));
     body.push_str(&format!("Install outdated: {}\n", app.outdated));
     body.push_str(&format!("Status: {}\n\n", app.install_status));
+    if let Some(ref d) = app.install_dir {
+        body.push_str(&crate::detected_other_mods_report(d));
+    }
     if let Ok(bytes) = std::fs::read(crate::log_path()) {
         let start = bytes.len().saturating_sub(128 * 1024);
         body.push_str("## Log (tail)\n");
@@ -2578,7 +2695,7 @@ pub fn render_previews(out_dir: &std::path::Path) -> Result<(), String> {
 fn render_one_preview(app: &App, w: i32, h: i32, path: &std::path::Path) -> Result<(), String> {
     unsafe {
         let screen = gdi::GetDC(null_mut());
-        let (mem, bmp, bits) = paint_to_dib(screen, w, h, app.scale, app).ok_or("CreateDIBSection failed")?;
+        let (mem, bmp, old_bmp, bits) = paint_to_dib(screen, w, h, app.scale, app).ok_or("CreateDIBSection failed")?;
         let raw = std::slice::from_raw_parts(bits, (w * h * 4) as usize);
         let mut rgba = vec![0u8; (w * h * 4) as usize];
         for (src, dst) in raw.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
@@ -2587,6 +2704,7 @@ fn render_one_preview(app: &App, w: i32, h: i32, path: &std::path::Path) -> Resu
             dst[2] = src[0];
             dst[3] = 255;
         }
+        SelectObject(mem, old_bmp);
         DeleteObject(bmp as HGDIOBJ);
         DeleteDC(mem);
         gdi::ReleaseDC(null_mut(), screen);

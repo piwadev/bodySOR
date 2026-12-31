@@ -106,6 +106,12 @@ fn host_is_launcher() -> bool {
 /// after runs there, out of the loader's lock.
 #[unsafe(no_mangle)]
 #[cfg(not(feature = "winmac-native"))]
+/// Unique PE export marker so installers can tell bodySOR apart from viseSOR and other mods.
+#[unsafe(no_mangle)]
+pub extern "C" fn bodysor_mod_id() -> u32 {
+    0x6253_4F52
+}
+
 pub unsafe extern "system" fn DllMain(
     _instance: HINSTANCE,
     reason: u32,

@@ -17,12 +17,12 @@ use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The line a session starts with.
-pub const SESSION_MARK: &str = "===== viseSOR session";
+pub const SESSION_MARK: &str = "===== bodySOR session";
 /// Legacy session mark from v0.01.
 pub const LEGACY_SESSION_MARK: &str = "===== CptnTrainer session";
 /// The line the injector writes before it injects: what follows belongs to
 /// the session about to start.
-pub const INJECTION_MARK: &str = "===== viseSOR injection";
+pub const INJECTION_MARK: &str = "===== bodySOR injection";
 pub const LEGACY_INJECTION_MARK: &str = "===== CptnTrainer injection";
 
 /// Sessions the file holds, the running one included.
