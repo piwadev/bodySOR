@@ -556,6 +556,17 @@ pub fn run() {
                     std::thread::sleep(wait);
                 }
                 let tick_start = Instant::now();
+                // The overlay's windows belong to this thread: answer any message
+                // sent to them so no other thread (or the system) waits on us.
+                unsafe {
+                    let mut msg: MSG = std::mem::zeroed();
+                    let mut pumped = 0;
+                    while pumped < 64 && PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                        pumped += 1;
+                    }
+                }
                 hooks::ll_watchdog();
                 cptn_trainer_menu::bodysor_tick();
                 if last_find.elapsed() >= FIND_EVERY {
@@ -676,8 +687,13 @@ pub fn run() {
                 if work & knobs::BODYSOR_THUMB != 0 {
                     if let Some(photo) = knobs::take_bodysor_item_photo() {
                         // Item photos read the game's own window only, so the menu never has to
-                        // hide and there is no blink. Cropping and saving run on a worker thread.
-                        bodysor_item_photo(game.hwnd, rect, photo);
+                        // hide and there is no blink. The capture itself (PrintWindow asks the
+                        // game's thread to redraw) runs on a worker thread too, so a slow
+                        // capture never stalls the menu, the pointer or F3.
+                        let game_hwnd = game.hwnd.map(|h| h as usize);
+                        std::thread::spawn(move || {
+                            bodysor_item_photo(game_hwnd.map(|h| h as HWND), rect, photo);
+                        });
                     } else {
                         // Hide the studio overlay for this capture so the character is photographed cleanly.
                         overlay.menu.hide();
@@ -686,28 +702,15 @@ pub fn run() {
                         bodysor_thumb(game.hwnd, rect);
                     }
                 }
-                // The menu: shown while open, repainted when its picture, its
-                // place or the sliding band changed.
-                let mut shown_now = false;
-                if cptn_trainer_menu::is_open()
-                    && let Some(frame) = cptn_trainer_menu::bodysor_frame(view.2, height)
-                {
-                    let at = (view.0, view.1);
-                    overlay.menu.present(&frame.layers, frame.version, at);
-                    knobs::set_menu_at(Some(at));
-                    shown_now = true;
-                } else {
-                    overlay.menu.hide();
-                    knobs::set_menu_at(None);
-                }
                 // The New PC layout's own pointer (the title hides the
                 // system one): a small window of its own that only moves,
                 // read from the cursor every beat — the menu's picture is
-                // never uploaded again for it.
+                // never uploaded again for it. Moved BEFORE the menu is
+                // repainted, so the pointer never waits for a slow repaint.
                 let mut pointer_now = false;
                 // Not over a window the player put on the game: that one
                 // has the pointer.
-                if ((shown_now && knobs::mouse_layout()) || knobs::editor_cursor())
+                if ((cptn_trainer_menu::is_open() && knobs::mouse_layout()) || knobs::editor_cursor())
                     && knobs::title_under_mouse()
                 {
                     let mut p = POINT { x: 0, y: 0 };
@@ -732,6 +735,20 @@ pub fn run() {
                 }
                 if !pointer_now {
                     overlay.pointer.hide();
+                }
+                // The menu: shown while open, repainted when its picture, its
+                // place or the sliding band changed.
+                let mut shown_now = false;
+                if cptn_trainer_menu::is_open()
+                    && let Some(frame) = cptn_trainer_menu::bodysor_frame(view.2, height)
+                {
+                    let at = (view.0, view.1);
+                    overlay.menu.present(&frame.layers, frame.version, at);
+                    knobs::set_menu_at(Some(at));
+                    shown_now = true;
+                } else {
+                    overlay.menu.hide();
+                    knobs::set_menu_at(None);
                 }
                 let order_due = last_order.elapsed() >= ORDER_EVERY;
                 if order_due {

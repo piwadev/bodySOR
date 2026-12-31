@@ -541,8 +541,29 @@ pub fn next_cmd_id() -> u64 {
     id
 }
 
+/// Commands the menu queued while the script thread held the bridge lock.
+/// The menu never waits for that lock: it leaves the command here and the
+/// script thread takes it at the start of its next tick.
+static DEFERRED: Mutex<VecDeque<BridgeCmd>> = Mutex::new(VecDeque::new());
+
 pub fn enqueue(cmd: BridgeCmd) {
-    let mut b = BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut deferred = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(mut b) = BRIDGE.try_lock() else {
+        if deferred.len() >= 256 {
+            deferred.pop_front();
+        }
+        deferred.push_back(cmd);
+        return;
+    };
+    // Keep order: older deferred commands go in first.
+    while let Some(old) = deferred.pop_front() {
+        enqueue_locked(&mut b, old);
+    }
+    drop(deferred);
+    enqueue_locked(&mut b, cmd);
+}
+
+fn enqueue_locked(b: &mut BridgeState, cmd: BridgeCmd) {
     match &cmd {
         BridgeCmd::SyncFromGame => {
             if b.queue.iter().any(|c| matches!(c, BridgeCmd::SyncFromGame)) {
@@ -679,16 +700,33 @@ pub fn expire_commit(id: u64) -> bool {
 }
 
 pub fn drain_results() -> Vec<BridgeResult> {
-    let mut b = BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
-    b.results.drain(..).collect()
+    // Never waits for the script thread; results stay queued until the next read.
+    match BRIDGE.try_lock() {
+        Ok(mut b) => b.results.drain(..).collect(),
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().results.drain(..).collect(),
+        Err(std::sync::TryLockError::WouldBlock) => Vec::new(),
+    }
 }
 
+/// Last snapshot the menu read, handed back when the script thread holds the lock.
+static LAST_SNAPSHOT: Mutex<Option<LiveGameSnapshot>> = Mutex::new(None);
+
 pub fn snapshot() -> LiveGameSnapshot {
-    BRIDGE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .snapshot
-        .clone()
+    // Never waits for the script thread.
+    match BRIDGE.try_lock() {
+        Ok(b) => {
+            let snap = b.snapshot.clone();
+            drop(b);
+            *LAST_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap.clone());
+            snap
+        }
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().snapshot.clone(),
+        Err(std::sync::TryLockError::WouldBlock) => LAST_SNAPSHOT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_default(),
+    }
 }
 
 /// Called every script-thread frame from `Game::update_bodysor`.
@@ -715,6 +753,12 @@ pub unsafe fn script_tick<F, S>(
 
     BRIDGE_ALIVE.store(true, Ordering::Relaxed);
     let mut b = BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let mut deferred = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(cmd) = deferred.pop_front() {
+            enqueue_locked(&mut b, cmd);
+        }
+    }
     b.last_tick = Some(Instant::now());
     b.snapshot.game_connected = ped_ref[0] != 0;
     b.snapshot.metaped_ready = metaped_ready;

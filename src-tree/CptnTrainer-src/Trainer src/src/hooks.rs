@@ -519,6 +519,11 @@ unsafe extern "system" fn keyboard_ll_proc(code: i32, wparam: WPARAM, lparam: LP
         // release is a no-op in every input handler, a missing one is
         // a stuck key — the choice is not close.
         let release = keys.flags & 0x80 != 0; // LLKHF_UP
+        // bodySOR: remember a menu-key press even if it is let go before the
+        // menu's next beat, so F3 always opens or closes the menu.
+        if vk == 0x72 && !release && keys.flags & 0x4000 == 0 {
+            cptn_trainer_menu::knobs::note_ll_toggle_press();
+        }
         // The physical state is followed always, swallowed or not: a
         // swallowed press never reaches the key state, and the menu
         // reads this view to still see its own keys.

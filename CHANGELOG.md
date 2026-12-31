@@ -1,5 +1,14 @@
 # bodySOR Changelog
 
+## v0.13 - 2026-12-31
+
+### Fixed
+- Fixed the mouse feeling slow and delayed in the bodySOR menu. The pointer is now moved before the menu is redrawn, so it follows the mouse without waiting for the redraw.
+- The menu no longer waits for the game's script thread when it reads game state or sends clothing and slider changes, so moving the mouse stays responsive while the game is busy.
+- Clicks now register on the first press, even a quick click that starts and ends between two menu updates.
+- Fixed the menu freezing and F3 no longer closing it. The menu window now handles its system messages every update, item photo captures run in the background, and F3 is checked before anything else and remembered even if it is tapped quickly.
+- F3 now closes the menu even when the game window is not in front.
+
 ## v0.12 - 2026-12-31
 
 ### Fixed

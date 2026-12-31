@@ -1241,9 +1241,34 @@ pub fn cursor() -> Option<(i32, i32)> {
 /// reaches `GetAsyncKeyState`.
 static LL_BUTTONS: AtomicU8 = AtomicU8::new(0);
 
+/// Presses of the left (bit 0) and right (bit 1) buttons the hook saw but the
+/// menu has not read yet. A click shorter than one slow menu beat is still seen.
+static LL_PRESSED: AtomicU8 = AtomicU8::new(0);
+/// Menu-key (F3) presses the hook saw but the menu has not read yet.
+static LL_TOGGLE_PRESSES: AtomicU32 = AtomicU32::new(0);
+
+/// Takes (and clears) a latched press of button \`bit\`.
+pub fn take_ll_pressed(bit: u8) -> bool {
+    let mask = 1u8 << bit;
+    LL_PRESSED.fetch_and(!mask, Ordering::Relaxed) & mask != 0
+}
+
+/// Notes a menu-key press from the keyboard hook.
+pub fn note_ll_toggle_press() {
+    LL_TOGGLE_PRESSES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Takes (and clears) the latched menu-key presses.
+pub fn take_ll_toggle_press() -> bool {
+    LL_TOGGLE_PRESSES.swap(0, Ordering::Relaxed) != 0
+}
+
 pub fn set_ll_button(bit: u8, down: bool) {
     let mask = 1u8 << bit;
     if down {
+        if bit < 2 {
+            LL_PRESSED.fetch_or(mask, Ordering::Relaxed);
+        }
         LL_BUTTONS.fetch_or(mask | 0x80, Ordering::Relaxed);
     } else {
         LL_BUTTONS.fetch_and(!mask, Ordering::Relaxed);

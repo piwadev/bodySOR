@@ -902,23 +902,15 @@ impl BodySorStudio {
         }
         self.pad_prev = pad_bits;
 
-        // Point #4: Gate ALL input on game window focus.
-        if !crate::poll::focused() {
-            self.dragging_slider = None;
-            self.mouse_was_down = false;
-            knobs::set_typing(false);
-            self.snapshot_keys();
-            return;
-        }
-
-        // Global open/close key (default F3)
+        // Global open/close key (default F3). Checked before the focus gate so
+        // F3 always opens or closes the menu, even when the game is not in front.
         let open_vk = self.state.settings.open_key.clamp(1, 254) as u8;
         let open_down = crate::poll::down(open_vk);
+        let latched_open = open_vk == 0x72 && knobs::take_ll_toggle_press();
         if !open_down {
             self.suppress_open_until_release = false;
         }
-        if open_down
-            && !self.open_key_was_down
+        if (latched_open || (open_down && !self.open_key_was_down))
             && !self.rebinding_open_key
             && !self.suppress_open_until_release
         {
@@ -932,11 +924,22 @@ impl BodySorStudio {
                 self.push_camera();
                 self.version = self.version.wrapping_add(1);
             }
-            self.open_key_was_down = open_down;
+            self.open_key_was_down = open_down || latched_open;
             self.snapshot_keys();
             return;
         }
         self.open_key_was_down = open_down;
+
+        // Point #4: Gate ALL input on game window focus.
+        if !crate::poll::focused() {
+            let _ = knobs::take_ll_pressed(0);
+            let _ = knobs::take_ll_pressed(1);
+            self.dragging_slider = None;
+            self.mouse_was_down = false;
+            knobs::set_typing(false);
+            self.snapshot_keys();
+            return;
+        }
 
         // Global Ctrl+Shift+F9 debug report
         let ctrl = crate::poll::down(0x11);
@@ -1029,8 +1032,10 @@ impl BodySorStudio {
         }
 
         let on_title = knobs::title_under_mouse();
-        let lmb = knobs::ll_button(0).unwrap_or_else(|| crate::poll::down(0x01));
-        if on_title && lmb && !self.mouse_was_down {
+        let lmb_now = knobs::ll_button(0).unwrap_or_else(|| crate::poll::down(0x01));
+        let lmb_latched = knobs::take_ll_pressed(0);
+        let lmb = lmb_now || lmb_latched;
+        if on_title && lmb && (!self.mouse_was_down || (lmb_latched && !lmb_now)) {
             self.scroll_focus_row = None;
             let (mx, my) = self.last_mouse;
             if self.item_menu.is_some()
@@ -1053,11 +1058,13 @@ impl BodySorStudio {
                 self.version = self.version.wrapping_add(1);
             }
         }
-        self.mouse_was_down = lmb;
+        self.mouse_was_down = lmb_now;
 
         // Camera look via Right Mouse Button drag (never conflicts with left-click menu UI).
-        let rmb = knobs::ll_button(1).unwrap_or_else(|| crate::poll::down(0x02));
-        if on_title && rmb && !self.rmb_was_down && self.modal == ModalKind::None {
+        let rmb_now = knobs::ll_button(1).unwrap_or_else(|| crate::poll::down(0x02));
+        let rmb_latched = knobs::take_ll_pressed(1);
+        let rmb = rmb_now || rmb_latched;
+        if on_title && rmb && (!self.rmb_was_down || (rmb_latched && !rmb_now)) && self.modal == ModalKind::None {
             let (mx, my) = self.last_mouse;
             if mx <= self.last_panel_x1 {
                 let row = self.hits.iter().rev().find_map(|h| match h.action {
