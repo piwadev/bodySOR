@@ -1,5 +1,21 @@
 # bodySOR Changelog
 
+## v0.02
+
+### Changed
+- The studio has a cleaner, calmer look: a softer dark panel, larger type, a slimmer sidebar with full names, and fewer boxes and borders.
+- Categories are chosen from one selector, with previous, next, and a list, instead of a wall of small chips.
+- Clothing rows show the item name, one short detail, and the price. The buy or wear button appears on the row you are on.
+- Outfit sets, the clothing bag, saved looks, settings, and management use the same quieter style.
+- Dialogs and notices are rounded, and settings text is shorter and easier to read.
+
+### Added
+- Buy this category, buy this section, or buy everything, each with a confirmation that shows the count and the price.
+- The clothing bag holds up to 50 outfits for Jason and 50 for Lucia. You can name, update, rename, duplicate, delete, and wear them.
+- Keep this outfit on, in Settings, puts your last worn outfit back if the game changes it. It waits and slows down if the game keeps changing it, and it pauses in vehicles, while swimming, in combat, and in cutscenes.
+- The last outfit you wore is saved as soon as it changes, separately for Jason and Lucia, and is put back on when the game starts again.
+- If bodySOR closes unexpectedly, the next launch says so. The troubleshooting report includes recent steps and clothing failures, with the item name, id, step, and reason.
+
 ## v0.01
 
 ### Added

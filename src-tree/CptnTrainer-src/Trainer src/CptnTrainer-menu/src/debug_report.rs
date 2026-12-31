@@ -346,7 +346,7 @@ pub fn save_bodysor_report(snap: &BodySorReportSnapshot) -> Result<PathBuf, Stri
 
     let mut body = String::with_capacity(16 * 1024);
     body.push_str("================================================================\n");
-    body.push_str(&format!("bodySOR Debug Report — v0.01 (build {BUILD_ID})\n"));
+    body.push_str(&format!("bodySOR Debug Report — v0.02 (build {BUILD_ID})\n"));
     body.push_str(&format!("Generated: {}\n", format_utc_datetime(secs)));
     body.push_str(&format!("Game build: {game_build}\n"));
     body.push_str("================================================================\n\n");
@@ -360,6 +360,22 @@ pub fn save_bodysor_report(snap: &BodySorReportSnapshot) -> Result<PathBuf, Stri
     ));
     body.push_str(&format!("Camera: {}\n", snap.camera_summary));
     body.push_str(&format!("Runtime: {}\n\n", snap.runtime_summary));
+
+    body.push_str("## Crash and clothing failure log\n");
+    body.push_str("Saved in the bodySOR data folder as breadcrumbs.log, next to state.toml.\n");
+    let crumbs = crate::bodysor_breadcrumbs::read_tail();
+    if crumbs.trim().is_empty() {
+        body.push_str("(nothing recorded yet)\n");
+    } else {
+        body.push_str(&crumbs);
+        body.push('\n');
+    }
+    if let Some(crash) = crate::bodysor_breadcrumbs::crash_text() {
+        body.push_str("\n## Last crash record\n");
+        body.push_str(&crash);
+        body.push('\n');
+    }
+    body.push('\n');
 
     body.push_str("## Dressing, Slider & Camera Steps\n");
     if snap.diag_lines.is_empty() {

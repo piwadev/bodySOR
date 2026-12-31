@@ -154,14 +154,10 @@ impl BodySorStudio {
         if let Some(fi) = self.focused_hit
             && let Some(hb) = self.hits.get(fi)
         {
-            stroke_rect(
-                cv,
-                hb.x0,
-                hb.y0,
-                (hb.x1 - hb.x0).max(1),
-                (hb.y1 - hb.y0).max(1),
-                RED_BRIGHT,
-            );
+            let fw = (hb.x1 - hb.x0).max(1);
+            let fh = (hb.y1 - hb.y0).max(1);
+            let rad = (fh as f32 * 0.28).clamp(4.0, 12.0);
+            stroke_round(cv, hb.x0, hb.y0, fw, fh, rad, 1.2, [242, 240, 236, 120]);
         }
     }
 

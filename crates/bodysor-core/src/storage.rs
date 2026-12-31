@@ -121,6 +121,7 @@ pub fn serialize_state(state: &BodySorState) -> String {
     set.insert("auto_apply_on_enter".into(), Value::Boolean(state.settings.auto_apply_on_enter));
     set.insert("free_mode".into(), Value::Boolean(state.settings.free_mode));
     set.insert("preview_camera".into(), Value::Boolean(state.settings.preview_camera));
+    set.insert("force_outfit".into(), Value::Boolean(state.settings.force_outfit));
     root.insert("settings".into(), Value::Table(set));
 
     let mut profs = toml::map::Map::new();
@@ -294,6 +295,7 @@ pub fn deserialize_state(raw: &str, catalog: &mut Catalog) -> Result<BodySorStat
         if let Some(v) = set.get("auto_apply_on_enter").and_then(Value::as_bool) { state.settings.auto_apply_on_enter = v; }
         if let Some(v) = set.get("free_mode").and_then(Value::as_bool) { state.settings.free_mode = v; }
         if let Some(v) = set.get("preview_camera").and_then(Value::as_bool) { state.settings.preview_camera = v; }
+        if let Some(v) = set.get("force_outfit").and_then(Value::as_bool) { state.settings.force_outfit = v; }
     }
 
     let read_f32_map = |t: Option<&toml::map::Map<String, Value>>| -> BTreeMap<String, f32> {

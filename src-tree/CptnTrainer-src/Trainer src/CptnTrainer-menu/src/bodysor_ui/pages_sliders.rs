@@ -19,7 +19,7 @@ fn draw_scrollbar(cv: &mut Canvas, x: i32, y: i32, w: i32, h: i32, total: usize,
     let thumb_h = ((h * visible as i32) / total as i32).max(sc(20.0, s));
     let max_scroll = total.saturating_sub(visible).max(1);
     let thumb_y = y + ((h - thumb_h) * offset.min(max_scroll) as i32) / max_scroll as i32;
-    fill_rect(cv, sb_x, thumb_y, sc(3.0, s), thumb_h, RED_DIM);
+    fill_round(cv, sb_x, thumb_y, sc(3.0, s).max(2), thumb_h, 1.5, [255, 255, 255, 46]);
 }
 
 impl BodySorStudio {
@@ -41,25 +41,29 @@ impl BodySorStudio {
         let s = fonts.scale;
         let mx = self.last_mouse.0;
         let my = self.last_mouse.1;
-        let pad = sc(12.0, s);
+        let pad = sc(4.0, s);
 
         let hov = mx >= x && mx < x + w && my >= y && my < y + h;
-        fill_rect(cv, x + 1, y + 1, w - 2, h - 2, if hov { BG_HOVER } else { BG_SURFACE });
+        let focused = self.focused_hit.and_then(|fi| self.hits.get(fi)).is_some_and(|hb| {
+            matches!(hb.action, HitAction::DragSlider { target: t, .. } if t == target)
+                || hb.action == HitAction::ResetSingleSlider(target)
+        });
+        if hov {
+            fill_round(cv, x - sc(8.0, s), y + 1, w + sc(12.0, s), h - 2, sc(8.0, s) as f32, [255, 255, 255, 8]);
+        }
 
-        let label_w = sc(152.0, s);
+        let label_w = sc(160.0, s);
         let rst_w = sc(28.0, s);
-        let val_w = sc(62.0, s);
+        let val_w = sc(64.0, s);
         let track_x0 = x + pad + label_w;
-        let track_x1 = (x + w - pad - rst_w - val_w - sc(12.0, s)).max(track_x0 + sc(60.0, s));
+        let track_x1 = (x + w - pad - rst_w - val_w - sc(8.0, s)).max(track_x0 + sc(60.0, s));
         let track_w = track_x1 - track_x0;
         let mid_y = y + h / 2;
 
-        draw_text_clipped(cv, &fonts.body, x + pad, baseline_center(y, h, &fonts.body), label_w - sc(8.0, s), label, TEXT_PRI);
+        draw_text_clipped(cv, &fonts.body, x + pad, baseline_center(y, h, &fonts.body), label_w - sc(12.0, s), label, TEXT_PRI);
 
-        // Slider track
-        let tr_h = sc(6.0, s).max(4);
-        fill_rect(cv, track_x0, mid_y - tr_h / 2, track_w, tr_h, BG_ELEVATED);
-        stroke_rect(cv, track_x0, mid_y - tr_h / 2, track_w, tr_h, BORDER);
+        let tr_h = sc(3.0, s).max(2);
+        fill_round(cv, track_x0, mid_y - tr_h / 2, track_w, tr_h, tr_h as f32 / 2.0, [255, 255, 255, 28]);
 
         let span = (max_v - min_v).max(0.001);
         let t = ((val - min_v) / span).clamp(0.0, 1.0);
@@ -68,20 +72,22 @@ impl BodySorStudio {
         let fill_b = track_x0 + (zero_t.max(t) * track_w as f32).round() as i32;
         if min_v < 0.0 && max_v > 0.0 {
             let zx = track_x0 + (zero_t * track_w as f32).round() as i32;
-            fill_rect(cv, zx, mid_y - tr_h, 1, tr_h * 2, TEXT_MUTED);
-            fill_rect(cv, fill_a, mid_y - tr_h / 2, (fill_b - fill_a).max(1), tr_h, RED);
+            fill_rect(cv, zx, mid_y - sc(5.0, s), 1, sc(10.0, s), [255, 255, 255, 50]);
+            if fill_b > fill_a {
+                fill_round(cv, fill_a, mid_y - tr_h / 2, fill_b - fill_a, tr_h, tr_h as f32 / 2.0, RED);
+            }
         } else {
-            fill_rect(cv, track_x0, mid_y - tr_h / 2, (t * track_w as f32).round() as i32, tr_h, RED);
+            let fw = (t * track_w as f32).round() as i32;
+            if fw > 0 {
+                fill_round(cv, track_x0, mid_y - tr_h / 2, fw, tr_h, tr_h as f32 / 2.0, RED);
+            }
         }
 
-        // Thumb knob
         let kx = track_x0 + (t * track_w as f32).round() as i32;
-        let kw = sc(10.0, s).max(8);
-        let kh = sc(16.0, s).max(12);
-        fill_rect(cv, kx - kw / 2, mid_y - kh / 2, kw, kh, TEXT_PRI);
-        stroke_rect(cv, kx - kw / 2, mid_y - kh / 2, kw, kh, RED_BRIGHT);
+        let kr = if hov || focused { sc(8.0, s) as f32 } else { sc(7.0, s) as f32 };
+        fill_circle(cv, kx as f32, mid_y as f32 + 1.0, kr + 1.0, [0, 0, 0, 70]);
+        fill_circle(cv, kx as f32, mid_y as f32, kr, TEXT_PRI);
 
-        // Hit box for dragging
         self.hits.push(HitBox {
             x0: track_x0 - sc(6.0, s),
             y0: y + 2,
@@ -90,24 +96,27 @@ impl BodySorStudio {
             action: HitAction::DragSlider { target, x0: track_x0, x1: track_x1 },
         });
 
-        // Numeric value
         let val_str = if unit == "cm" {
-            format!("{:+.1}cm", val)
+            format!("{:+.1} cm", val)
         } else if min_v >= 0.0 {
             format!("{:.0}%", val)
         } else {
             format!("{:+.0}%", val)
         };
-        let vx = track_x1 + sc(10.0, s);
-        let vcol = if (val - if min_v >= 100.0 { 100.0 } else { 0.0 }).abs() > 0.05 { RED_BRIGHT } else { TEXT_SEC };
-        cv.text(&fonts.small, vx, baseline_center(y, h, &fonts.small), &val_str, vcol);
+        let changed = (val - if min_v >= 100.0 { 100.0 } else { 0.0 }).abs() > 0.05;
+        draw_text_right(cv, &fonts.small, track_x1 + sc(10.0, s) + val_w, baseline_center(y, h, &fonts.small), &val_str, if changed { TEXT_PRI } else { TEXT_MUTED });
 
-        // Individual reset button
+        // Reset: a subtle icon, shown while the row is hovered or focused.
         let rx = x + w - pad - rst_w;
-        let ry = y + (h - sc(22.0, s)) / 2;
-        let rh = sc(22.0, s);
-        let rhov = mx >= rx && mx < rx + rst_w && my >= ry && my < ry + rh;
-        draw_button(cv, &mut self.hits, &fonts.small, rx, ry, rst_w, rh, "R", false, rhov, HitAction::ResetSingleSlider(target));
+        let ry = y + (h - rst_w) / 2;
+        let rhov = mx >= rx && mx < rx + rst_w && my >= ry && my < ry + rst_w;
+        if hov || focused || rhov {
+            if rhov {
+                fill_round(cv, rx, ry, rst_w, rst_w, rst_w as f32 / 2.0, BG_HOVER);
+            }
+            draw_glyph(cv, Glyph::Reset, (rx + rst_w / 2) as f32, (ry + rst_w / 2) as f32, sc(14.0, s) as f32, if rhov { TEXT_PRI } else { TEXT_MUTED });
+        }
+        self.hits.push(HitBox { x0: rx, y0: ry, x1: rx + rst_w, y1: ry + rst_w, action: HitAction::ResetSingleSlider(target) });
     }
 
     pub fn paint_body_page(&mut self, cv: &mut Canvas, x: i32, y: i32, w: i32, h: i32, fonts: &StudioFonts) {
@@ -124,12 +133,12 @@ impl BodySorStudio {
             (SliderSubTab::Presets, "Presets", sc(82.0, s)),
         ] {
             let act = self.slider_subtab == st;
-            draw_button(
-                cv, &mut self.hits, &fonts.small, bx, y, bw, top_h, lbl, act,
+            let used = draw_underline_tab(
+                cv, &mut self.hits, &fonts.body, bx, y, top_h + sc(6.0, s), lbl, act,
                 mx >= bx && mx < bx + bw && my >= y && my < y + top_h,
-                HitAction::SelectSliderSubTab(st),
+                s, HitAction::SelectSliderSubTab(st),
             );
-            bx += bw + sc(5.0, s);
+            bx += used + sc(24.0, s);
         }
 
         // Right-aligned Save / Cancel / Reset
@@ -143,9 +152,9 @@ impl BodySorStudio {
             HitAction::SaveSliders,
         );
         rx -= cancel_w + sc(5.0, s);
-        draw_button(
-            cv, &mut self.hits, &fonts.small, rx, y, cancel_w, top_h, "Cancel", false,
-            mx >= rx && mx < rx + cancel_w && my >= y && my < y + top_h,
+        draw_quiet_button(
+            cv, &mut self.hits, &fonts.small, rx, y, cancel_w, top_h, "Cancel",
+            mx >= rx && mx < rx + cancel_w && my >= y && my < y + top_h, TEXT_SEC,
             HitAction::CancelSliders,
         );
         rx -= reset_w + sc(5.0, s);
@@ -154,9 +163,9 @@ impl BodySorStudio {
         } else {
             HitAction::ResetAllBodySliders
         };
-        draw_button(
-            cv, &mut self.hits, &fonts.small, rx, y, reset_w, top_h, "Reset", false,
-            mx >= rx && mx < rx + reset_w && my >= y && my < y + top_h,
+        draw_quiet_button(
+            cv, &mut self.hits, &fonts.small, rx, y, reset_w, top_h, "Reset",
+            mx >= rx && mx < rx + reset_w && my >= y && my < y + top_h, TEXT_SEC,
             rst_act,
         );
 
@@ -176,8 +185,8 @@ impl BodySorStudio {
                     }
                     let act = self.body_group == gi;
                     let hov = mx >= cx && mx < cx + cw && my >= cy && my < cy + chip_h;
-                    fill_rect(cv, cx, cy, cw, chip_h, if act { RED } else if hov { BG_HOVER } else { BG_ELEVATED });
-                    stroke_rect(cv, cx, cy, cw, chip_h, if act { RED_BRIGHT } else { BORDER });
+                    fill_round(cv, cx, cy, cw, chip_h, chip_h as f32 / 2.0, if act { [255, 255, 255, 28] } else if hov { [255, 255, 255, 14] } else { [0, 0, 0, 0] });
+                    
                     cv.text(&fonts.small, cx + sc(7.0, s), baseline_center(cy, chip_h, &fonts.small), lbl, TEXT_PRI);
                     self.hits.push(HitBox { x0: cx, y0: cy, x1: cx + cw, y1: cy + chip_h, action: HitAction::SelectBodyGroup(gi) });
                     cx += cw + sc(5.0, s);
@@ -185,9 +194,7 @@ impl BodySorStudio {
 
                 let list_y = cy + chip_h + sc(8.0, s);
                 let list_h = (y + h - list_y).max(sc(80.0, s));
-                fill_rect(cv, x, list_y, w, list_h, BG_SURFACE);
-                stroke_rect(cv, x, list_y, w, list_h, BORDER);
-
+                                
                 let active_grp = BodyGroup::ALL[self.body_group.min(BodyGroup::ALL.len() - 1)];
                 let lo = self.state.admin.slider_limits.body_min_pct;
                 let hi = self.state.admin.slider_limits.body_max_pct;
@@ -225,9 +232,7 @@ impl BodySorStudio {
             }
             SliderSubTab::HeightAndFit => {
                 let list_h = (y + h - cy).max(sc(80.0, s));
-                fill_rect(cv, x, cy, w, list_h, BG_SURFACE);
-                stroke_rect(cv, x, cy, w, list_h, BORDER);
-
+                                
                 let row_h = sc(38.0, s);
                 let mut ry = cy + sc(6.0, s);
                 let h_max = self.state.admin.slider_limits.height_max_pct.min(HEIGHT_MAX_PCT);
@@ -259,9 +264,7 @@ impl BodySorStudio {
             }
             SliderSubTab::Presets => {
                 let list_h = (y + h - cy).max(sc(80.0, s));
-                fill_rect(cv, x, cy, w, list_h, BG_SURFACE);
-                stroke_rect(cv, x, cy, w, list_h, BORDER);
-
+                                
                 let row_h = sc(58.0, s);
                 let visible = ((list_h - sc(8.0, s)) / row_h).max(1) as usize;
                 self.last_list_total = BODY_PRESETS.len();
@@ -299,17 +302,17 @@ impl BodySorStudio {
         // Subtab row: Face Morphs (30) | Facial Hair | Tattoos
         let mut bx = x;
         for (st, lbl, bw) in [
-            (FaceSubTab::Morphs, "Face Morphs (30)", sc(132.0, s)),
+            (FaceSubTab::Morphs, "Face", sc(132.0, s)),
             (FaceSubTab::FacialHair, "Facial Hair", sc(96.0, s)),
             (FaceSubTab::Tattoos, "Tattoos", sc(84.0, s)),
         ] {
             let act = self.face_subtab == st;
-            draw_button(
-                cv, &mut self.hits, &fonts.small, bx, y, bw, top_h, lbl, act,
+            let used = draw_underline_tab(
+                cv, &mut self.hits, &fonts.body, bx, y, top_h + sc(6.0, s), lbl, act,
                 mx >= bx && mx < bx + bw && my >= y && my < y + top_h,
-                HitAction::SelectFaceSubTab(st),
+                s, HitAction::SelectFaceSubTab(st),
             );
-            bx += bw + sc(5.0, s);
+            bx += used + sc(24.0, s);
         }
 
         if self.face_subtab == FaceSubTab::Morphs {
@@ -319,9 +322,9 @@ impl BodySorStudio {
             let mut rx = x + w - save_w;
             draw_button(cv, &mut self.hits, &fonts.small, rx, y, save_w, top_h, "Save", self.sliders_dirty, mx >= rx && mx < rx + save_w && my >= y && my < y + top_h, HitAction::SaveSliders);
             rx -= cancel_w + sc(5.0, s);
-            draw_button(cv, &mut self.hits, &fonts.small, rx, y, cancel_w, top_h, "Cancel", false, mx >= rx && mx < rx + cancel_w && my >= y && my < y + top_h, HitAction::CancelSliders);
+            draw_quiet_button(cv, &mut self.hits, &fonts.small, rx, y, cancel_w, top_h, "Cancel", mx >= rx && mx < rx + cancel_w && my >= y && my < y + top_h, TEXT_SEC, HitAction::CancelSliders);
             rx -= reset_w + sc(5.0, s);
-            draw_button(cv, &mut self.hits, &fonts.small, rx, y, reset_w, top_h, "Reset", false, mx >= rx && mx < rx + reset_w && my >= y && my < y + top_h, HitAction::ResetAllFaceSliders);
+            draw_quiet_button(cv, &mut self.hits, &fonts.small, rx, y, reset_w, top_h, "Reset", mx >= rx && mx < rx + reset_w && my >= y && my < y + top_h, TEXT_SEC, HitAction::ResetAllFaceSliders);
 
             // 6 FaceSection chips
             let mut cy = y + top_h + sc(8.0, s);
@@ -336,8 +339,8 @@ impl BodySorStudio {
                 }
                 let act = self.face_section == si;
                 let hov = mx >= cx && mx < cx + cw && my >= cy && my < cy + chip_h;
-                fill_rect(cv, cx, cy, cw, chip_h, if act { RED } else if hov { BG_HOVER } else { BG_ELEVATED });
-                stroke_rect(cv, cx, cy, cw, chip_h, if act { RED_BRIGHT } else { BORDER });
+                fill_round(cv, cx, cy, cw, chip_h, chip_h as f32 / 2.0, if act { [255, 255, 255, 28] } else if hov { [255, 255, 255, 14] } else { [0, 0, 0, 0] });
+                
                 cv.text(&fonts.small, cx + sc(7.0, s), baseline_center(cy, chip_h, &fonts.small), lbl, TEXT_PRI);
                 self.hits.push(HitBox { x0: cx, y0: cy, x1: cx + cw, y1: cy + chip_h, action: HitAction::SelectFaceSection(si) });
                 cx += cw + sc(5.0, s);
@@ -345,9 +348,7 @@ impl BodySorStudio {
 
             let list_y = cy + chip_h + sc(8.0, s);
             let list_h = (y + h - list_y).max(sc(80.0, s));
-            fill_rect(cv, x, list_y, w, list_h, BG_SURFACE);
-            stroke_rect(cv, x, list_y, w, list_h, BORDER);
-
+                        
             let active_sec = FaceSection::ALL[self.face_section.min(FaceSection::ALL.len() - 1)];
             let lo = self.state.admin.slider_limits.face_min_pct;
             let hi = self.state.admin.slider_limits.face_max_pct;

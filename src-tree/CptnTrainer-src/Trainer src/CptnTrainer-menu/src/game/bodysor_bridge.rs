@@ -196,6 +196,8 @@ pub struct LiveGameSnapshot {
     pub outfit_stripped: bool,
     pub leaked_assets_released: u64,
     pub last_error: Option<String>,
+    /// In a vehicle, swimming, in combat, or a cutscene: do not re-dress.
+    pub unsafe_moment: bool,
 }
 
 impl Default for LiveGameSnapshot {
@@ -210,6 +212,7 @@ impl Default for LiveGameSnapshot {
             worn_hashes: Vec::new(),
             preview_active: false,
             outfit_stripped: false,
+            unsafe_moment: false,
             leaked_assets_released: 0,
             last_error: None,
         }
@@ -275,6 +278,7 @@ static BRIDGE: Mutex<BridgeState> = Mutex::new(BridgeState {
         worn_hashes: Vec::new(),
         preview_active: false,
         outfit_stripped: false,
+        unsafe_moment: false,
         leaked_assets_released: 0,
         last_error: None,
     },
@@ -501,6 +505,22 @@ pub unsafe fn script_tick<F, S>(
     if who != b.last_who && who >= 0 {
         b.last_who = who;
         b.morphs_dirty = true;
+    }
+
+    // Safety sample for outfit lock: throttled, script thread only.
+    {
+        static LAST_SAFETY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        let prev = LAST_SAFETY.load(Ordering::Relaxed);
+        if ped_ref[0] != 0 && now_ms.saturating_sub(prev) >= 500 {
+            LAST_SAFETY.store(now_ms, Ordering::Relaxed);
+            let mut yes = |h: u64, args: &[u64]| call_native(h, args).map(|r| r[0] & 0xff != 0).unwrap_or(false);
+            let veh = yes(0xE2DA_35F4_6685_4298, &[ped_ref[0], ped_ref[1], 0]);
+            let swim = yes(0xED6A_4B3D_621C_D89C, &[ped_ref[0], ped_ref[1]]);
+            let combat = yes(0x9959_D871_B7A6_0E03, &[ped_ref[0], ped_ref[1], 0, 0]);
+            let cut = yes(0x5729_0336_25ED_A6F2, &[]);
+            b.snapshot.unsafe_moment = veh || swim || combat || cut;
+        }
     }
 
     // 1. Tick scripted preview camera on the script thread.

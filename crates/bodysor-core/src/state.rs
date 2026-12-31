@@ -148,6 +148,8 @@ pub struct Settings {
     pub auto_apply_on_enter: bool,
     pub free_mode: bool,
     pub preview_camera: bool,
+    /// Keep the last worn outfit on, putting it back if the game changes it.
+    pub force_outfit: bool,
     pub accent_red_intensity: f32,
 }
 
@@ -160,6 +162,7 @@ impl Default for Settings {
             auto_apply_on_enter: true,
             free_mode: false,
             preview_camera: true,
+            force_outfit: false,
             accent_red_intensity: 1.0,
         }
     }

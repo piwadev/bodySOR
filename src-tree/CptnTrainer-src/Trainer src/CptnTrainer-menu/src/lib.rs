@@ -37,6 +37,7 @@
 
 pub mod actions;
 pub mod bodysor_ui;
+pub mod bodysor_breadcrumbs;
 pub mod aimbot;
 pub mod skeleton;
 #[cfg(windows)]
@@ -111,6 +112,7 @@ static BODYSOR_FONTS: std::sync::Mutex<Option<(u32, bodysor_ui::StudioFonts)>> =
 static BODYSOR_PADS: std::sync::Mutex<Option<poll::Pads>> = std::sync::Mutex::new(None);
 
 pub fn bodysor_shutdown() {
+    bodysor_breadcrumbs::end_session();
     #[cfg(windows)]
     game::pose_morphs::shutdown();
 }
@@ -134,6 +136,14 @@ pub fn bodysor_tick() {
 static BODYSOR_FRAME_CACHE: std::sync::Mutex<Option<(u64, u32, u32, std::sync::Arc<paint::Layers>)>> =
     std::sync::Mutex::new(None);
 
+/// The faces bodySOR draws with: the embedded Inter family on Windows.
+pub fn bodysor_fonts() -> Box<dyn font::FontSource + Send> {
+    #[cfg(windows)]
+    return Box::new(crate::gdi::BodySorGdi);
+    #[cfg(not(windows))]
+    Box::new(crate::font::Dots)
+}
+
 pub fn bodysor_frame(width: u32, height: u32) -> Option<Frame> {
     let mut guard = BODYSOR_STUDIO.lock().unwrap_or_else(|e| e.into_inner());
     let studio = guard.get_or_insert_with(bodysor_ui::BodySorStudio::new);
@@ -144,7 +154,7 @@ pub fn bodysor_frame(width: u32, height: u32) -> Option<Frame> {
     let mut fg = BODYSOR_FONTS.lock().unwrap_or_else(|e| e.into_inner());
     let need_fonts = fg.as_ref().is_none_or(|(h, _)| *h != height);
     if need_fonts {
-        let src = app::system_fonts();
+        let src = bodysor_fonts();
         *fg = Some((height, bodysor_ui::StudioFonts::new(src.as_ref(), s)));
     }
     let mut cache = BODYSOR_FRAME_CACHE.lock().unwrap_or_else(|e| e.into_inner());

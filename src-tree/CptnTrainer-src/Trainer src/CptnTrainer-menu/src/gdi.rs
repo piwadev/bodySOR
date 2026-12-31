@@ -426,3 +426,65 @@ fn system_fonts_give_chinese_glyphs() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// bodySOR: the embedded Inter family (SIL Open Font License 1.1, see
+// bodysor_ui/fonts/OFL.txt). Registered privately for this process so the
+// studio draws with the same face on every Windows install, and so the
+// previews match the game.
+// ---------------------------------------------------------------------------
+
+static INTER_REGULAR: &[u8] = include_bytes!("bodysor_ui/fonts/Inter-Regular.ttf");
+static INTER_MEDIUM: &[u8] = include_bytes!("bodysor_ui/fonts/Inter-Medium.ttf");
+static INTER_SEMIBOLD: &[u8] = include_bytes!("bodysor_ui/fonts/Inter-SemiBold.ttf");
+
+fn register_inter() -> bool {
+    use std::sync::OnceLock;
+    static OK: OnceLock<bool> = OnceLock::new();
+    *OK.get_or_init(|| {
+        let mut ok = true;
+        for data in [INTER_REGULAR, INTER_MEDIUM, INTER_SEMIBOLD] {
+            let mut count = 0u32;
+            // SAFETY: the byte slices are 'static font files; GDI copies what it needs.
+            let handle = unsafe {
+                windows_sys::Win32::Graphics::Gdi::AddFontMemResourceEx(
+                    data.as_ptr() as *const core::ffi::c_void,
+                    data.len() as u32,
+                    std::ptr::null(),
+                    &mut count,
+                )
+            };
+            ok &= !handle.is_null() && count > 0;
+        }
+        ok
+    })
+}
+
+/// Inter for the bodySOR studio. Falls back to the system faces if the
+/// embedded fonts cannot be registered.
+pub struct BodySorGdi;
+
+impl FontSource for BodySorGdi {
+    fn atlas(&self, face: Face, px: u32) -> Atlas {
+        if register_inter() {
+            let (name, weight) = match face {
+                Face::Script => ("Inter SemiBold", 600),
+                Face::Bold => ("Inter SemiBold", 600),
+                Face::Body => ("Inter", 400),
+            };
+            if let Some(a) = made(name, weight, px, Some(weight)) {
+                return a;
+            }
+        }
+        Gdi.atlas(face, px)
+    }
+}
+
+/// Medium weight, for labels that should sit between regular and semibold.
+pub fn bodysor_medium(px: u32) -> Option<Atlas> {
+    if register_inter() {
+        made("Inter Medium", 500, px, Some(500))
+    } else {
+        None
+    }
+}

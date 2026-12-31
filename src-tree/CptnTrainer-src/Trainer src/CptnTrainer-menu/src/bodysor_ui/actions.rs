@@ -67,6 +67,120 @@ impl BodySorStudio {
         self.toast(friendly, is_err);
     }
 
+
+    /// Items and total price for a buy-all scope: 0 = current category, 1 = this tab, 2 = everything.
+    pub fn buy_all_quote(&self, scope: u8) -> (Vec<u32>, u64) {
+        let g = self.state.active_character.gender();
+        let cats = self.categories_for_tab();
+        let selected = if self.category_idx == 0 {
+            None
+        } else {
+            cats.get(self.category_idx - 1)
+                .and_then(|&ci| self.catalog.categories.get(ci))
+                .map(|c| c.index)
+        };
+        let tab_cats: Vec<u16> = cats
+            .iter()
+            .filter_map(|&ci| self.catalog.categories.get(ci).map(|c| c.index))
+            .collect();
+        let mut ids = Vec::new();
+        let mut cost = 0u64;
+        for it in &self.catalog.items {
+            if !it.enabled || !it.gender.matches(g) || self.state.owned_items.contains(&it.id) {
+                continue;
+            }
+            let include = match scope {
+                0 => {
+                    if let Some(c) = selected {
+                        it.cat == c
+                    } else {
+                        tab_cats.contains(&it.cat)
+                    }
+                }
+                1 => tab_cats.contains(&it.cat),
+                _ => true,
+            };
+            if include {
+                ids.push(it.id);
+                if !self.state.settings.free_mode {
+                    cost += it.base_price as u64;
+                }
+            }
+        }
+        (ids, cost)
+    }
+
+    fn buy_all_now(&mut self, scope: u8) {
+        let (ids, cost) = self.buy_all_quote(scope);
+        if ids.is_empty() {
+            self.toast("You already own all of these.", false);
+            return;
+        }
+        if self.state.wallet_balance < cost {
+            self.toast(
+                format!("Not enough balance. This costs ${cost}, and you have ${}.", self.state.wallet_balance),
+                true,
+            );
+            return;
+        }
+        self.state.wallet_balance -= cost;
+        let n = ids.len();
+        for id in ids {
+            self.state.owned_items.insert(id);
+            if !self.state.acquired_order.contains(&id) {
+                self.state.acquired_order.push(id);
+            }
+        }
+        self.persist();
+        self.toast(format!("Unlocked {n} pieces for ${cost}."), false);
+    }
+
+
+    /// When outfit lock is on, put the saved worn pieces back if the game changed them.
+    /// Waits for two matching mismatches, backs off after each re-apply, and skips
+    /// previews, pending changes, vehicles, swimming, combat and cutscenes.
+    #[cfg(windows)]
+    pub fn enforce_forced_outfit(&mut self, snap: &bodysor_bridge::LiveGameSnapshot, now: Instant) {
+        if !self.state.settings.force_outfit || !snap.game_connected || !snap.metaped_ready || !snap.character_known {
+            self.force_mismatch = 0;
+            return;
+        }
+        if snap.preview_active || snap.outfit_stripped || snap.unsafe_moment || !self.pending_commits.is_empty() {
+            self.force_mismatch = 0;
+            return;
+        }
+        if let Some(next) = self.force_next_check
+            && now < next
+        {
+            return;
+        }
+        let want = self.state.active_profile().all_worn_items();
+        if want.is_empty() {
+            return;
+        }
+        let missing = want.iter().any(|id| !snap.worn_hashes.contains(id));
+        if !missing {
+            self.force_mismatch = 0;
+            self.force_backoff_ms = 1500;
+            self.force_next_check = Some(now + std::time::Duration::from_millis(1000));
+            return;
+        }
+        self.force_mismatch = self.force_mismatch.saturating_add(1);
+        if self.force_mismatch < 2 {
+            self.force_next_check = Some(now + std::time::Duration::from_millis(500));
+            return;
+        }
+        self.force_mismatch = 0;
+        let id = bodysor_bridge::next_cmd_id();
+        bodysor_bridge::enqueue(BridgeCmd::AutoLoadOutfit { id, items: want });
+        bodysor_bridge::diag_log(format!("outfit lock: re-applied saved outfit, next wait {} ms", self.force_backoff_ms));
+        self.force_next_check = Some(now + std::time::Duration::from_millis(self.force_backoff_ms));
+        self.force_backoff_ms = (self.force_backoff_ms * 2).min(30_000);
+    }
+
+    #[cfg(not(windows))]
+    pub fn enforce_forced_outfit(&mut self, _snap: &(), _now: Instant) {}
+
     pub fn persist(&mut self) {
         if let Err(e) = save_state(&self.state, &self.state_path) {
             self.detail_toast(
@@ -385,6 +499,7 @@ impl BodySorStudio {
         match action {
             HitAction::FocusOnly => {}
             HitAction::SelectTab(t) => {
+                self.category_menu_open = false;
                 if self.tab != t {
                     self.cancel_active_preview();
                     self.tab = t;
@@ -410,6 +525,29 @@ impl BodySorStudio {
                     }
                 }
             }
+            HitAction::BuyAllPrompt(scope) => {
+                let (ids, cost) = self.buy_all_quote(scope);
+                if ids.is_empty() {
+                    self.toast("You already own all of these.", false);
+                } else {
+                    self.modal = ModalKind::ConfirmBuyAll(scope);
+                    let _ = cost;
+                }
+            }
+            HitAction::ToggleForceOutfit => {
+                self.state.settings.force_outfit = !self.state.settings.force_outfit;
+                self.force_next_check = None;
+                self.force_backoff_ms = 1500;
+                self.persist();
+                self.toast(
+                    if self.state.settings.force_outfit {
+                        "Outfit locked. It will be put back on if the game changes it."
+                    } else {
+                        "Outfit unlocked."
+                    },
+                    false,
+                );
+            }
             HitAction::TogglePreviewWhileBrowsing => {
                 self.state.settings.preview_while_browsing =
                     !self.state.settings.preview_while_browsing;
@@ -418,7 +556,24 @@ impl BodySorStudio {
                 }
                 self.persist();
             }
+            HitAction::ToggleCategoryMenu => {
+                self.category_menu_open = !self.category_menu_open;
+            }
+            HitAction::CloseCategoryMenu => {
+                self.category_menu_open = false;
+            }
+            HitAction::StepCategory(dir) => {
+                let total = self.categories_for_tab().len() + 1;
+                if total > 0 {
+                    let cur = self.category_idx.min(total - 1) as i32;
+                    self.category_idx = (cur + dir).rem_euclid(total as i32) as usize;
+                    self.item_cursor = 0;
+                    self.item_scroll.offset = 0;
+                }
+                self.category_menu_open = false;
+            }
             HitAction::SelectCategory(ci) => {
+                self.category_menu_open = false;
                 self.category_idx = ci;
                 self.item_cursor = 0;
                 self.item_scroll.offset = 0;
@@ -659,7 +814,9 @@ impl BodySorStudio {
                 }
             }
             HitAction::DuplicateCustomOutfit(cid) => {
-                if self
+                if self.state.active_profile().custom_outfits.len() >= 50 {
+                    self.toast("Your clothing bag is full (50 outfits). Delete one to duplicate another.", true);
+                } else if self
                     .state
                     .duplicate_custom_outfit(&cid, now_unix())
                     .is_some()
@@ -886,6 +1043,8 @@ impl BodySorStudio {
                 buy,
                 created_at: Instant::now(),
             });
+            let name = self.catalog.get(item_id).map(|i| i.name.clone()).unwrap_or_default();
+            crate::bodysor_breadcrumbs::step(format!("about to wear {name} (id {item_id}, 0x{item_id:08X}) buy={buy}"));
             bodysor_bridge::enqueue(BridgeCmd::EquipItem {
                 id: cmd_id,
                 item_hash: item_id,
@@ -970,12 +1129,19 @@ impl BodySorStudio {
         match modal {
             ModalKind::ConfirmPurchaseItem(id) => self.commit_item_now(id, true),
             ModalKind::ConfirmPurchaseOutfit(oid) => self.commit_outfit_now(oid, true),
+            ModalKind::ConfirmBuyAll(scope) => {
+                self.buy_all_now(scope);
+            }
             ModalKind::NewOutfitName => {
                 let name = if txt.is_empty() {
                     self.default_outfit_name()
                 } else {
                     txt
                 };
+                if self.state.active_profile().custom_outfits.len() >= 50 {
+                    self.toast("Your clothing bag is full (50 outfits). Delete one to save another.", true);
+                    return;
+                }
                 let worn = self.state.active_profile().all_worn_items();
                 self.state.create_custom_outfit(name, worn, now_unix());
                 self.persist();
@@ -1081,6 +1247,17 @@ impl BodySorStudio {
             }) {
                 let commit = self.pending_commits.remove(pos);
                 if !res.ok {
+                    let (item_id, step, name) = match &commit {
+                        PendingCommit::Item { item_id, .. } => {
+                            let name = self.catalog.get(*item_id).map(|i| i.name.clone()).unwrap_or_else(|| "item".into());
+                            (*item_id, "wear or buy item", name)
+                        }
+                        PendingCommit::Outfit { outfit_id, items, .. } => {
+                            let name = self.catalog.outfit_by_id(outfit_id).map(|o| o.name.clone()).unwrap_or_else(|| outfit_id.clone());
+                            (items.first().copied().unwrap_or(0), "wear outfit", name)
+                        }
+                    };
+                    crate::bodysor_breadcrumbs::clothing_failure(&name, item_id, step, &res.message);
                     self.detail_toast(
                         &format!("commit id={} failed: {}", res.id, res.message),
                         "Couldn't apply that change. You weren't charged.",

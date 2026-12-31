@@ -14,11 +14,11 @@ fn save_shot(studio: &mut BodySorStudio, w: u32, h: u32, fonts: &StudioFonts, pa
 }
 
 fn main() {
-    let out_dir = PathBuf::from(r"Z:\workspace\bodysor\preview");
+    let out_dir = PathBuf::from(r"Z:\workspace\bodysor\preview\v0.02");
     let _ = std::fs::create_dir_all(&out_dir);
 
     let (w, h) = (1920u32, 1080u32);
-    let src = cptn_trainer_menu::system_fonts();
+    let src = cptn_trainer_menu::bodysor_fonts();
     let fonts = StudioFonts::new(src.as_ref(), 1.0);
 
     let mut studio = BodySorStudio::new();
@@ -118,5 +118,30 @@ fn main() {
     studio.tab = MainTab::Store;
     save_shot(&mut studio, 2560, 1440, &fonts_1440, &out_dir.join("13_scaling_1440p.png"));
 
-    println!("Rendered 14 real Windows GDI antialiased PNG previews!");
+    // Extra review shots: clothing bag, buy-all confirmation, category list.
+    studio.modal = cptn_trainer_menu::bodysor_ui::ModalKind::None;
+    studio.state.active_character = CharacterId::Jason;
+    studio.tab = MainTab::Outfits;
+    studio.outfits_subtab = cptn_trainer_menu::bodysor_ui::OutfitsSubTab::Custom;
+    {
+        let profile = studio.state.active_profile_mut();
+        for (i, name) in ["Evening Streetwear", "Beach day", "Tailored jacket"].iter().enumerate() {
+            profile.custom_outfits.push(bodysor_core::state::CustomOutfit {
+                id: format!("bag{i}"),
+                name: name.to_string(),
+                items: vec![1, 2, 3],
+                created_ts: 1735600000,
+            });
+        }
+    }
+    save_shot(&mut studio, w, h, &fonts, &out_dir.join("14_clothing_bag.png"));
+    studio.outfits_subtab = cptn_trainer_menu::bodysor_ui::OutfitsSubTab::PreMade;
+    studio.modal = cptn_trainer_menu::bodysor_ui::ModalKind::ConfirmBuyAll(2);
+    studio.tab = MainTab::Store;
+    save_shot(&mut studio, w, h, &fonts, &out_dir.join("15_buy_all_confirm.png"));
+    studio.modal = cptn_trainer_menu::bodysor_ui::ModalKind::None;
+    studio.category_menu_open = true;
+    save_shot(&mut studio, w, h, &fonts, &out_dir.join("16_category_menu.png"));
+
+    println!("Rendered previews!");
 }

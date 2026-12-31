@@ -86,6 +86,12 @@ pub struct BodySorStudio {
     pub open: bool,
     pub tab: MainTab,
     pub category_idx: usize,
+    pub category_menu_open: bool,
+    pub force_next_check: Option<Instant>,
+    pub force_backoff_ms: u64,
+    pub force_mismatch: u8,
+    pub startup_note: Option<String>,
+    pub category_anchor: (i32, i32, i32),
     pub item_cursor: usize,
     pub item_scroll: ListScroll,
     pub outfit_scroll: ListScroll,
@@ -174,6 +180,7 @@ impl BodySorStudio {
         let data_dir = default_data_dir();
         let _ = std::fs::create_dir_all(&data_dir);
         let state_path = data_dir.join("state.toml");
+        let unclean = crate::bodysor_breadcrumbs::begin_session();
         let mut state = load_state(&state_path, &mut catalog);
         if !state.migrated_from_visesor {
             let _ = try_auto_migrate_visesor(&mut state);
@@ -186,6 +193,12 @@ impl BodySorStudio {
             open: false,
             tab: MainTab::Overview,
             category_idx: 0,
+            category_menu_open: false,
+            force_next_check: None,
+            force_backoff_ms: 1500,
+            force_mismatch: 0,
+            startup_note: unclean,
+            category_anchor: (0, 0, 0),
             item_cursor: 0,
             item_scroll: ListScroll::default(),
             outfit_scroll: ListScroll::default(),
@@ -258,6 +271,9 @@ impl BodySorStudio {
     }
 
     pub fn tick_runtime(&mut self) {
+        if let Some(note) = self.startup_note.take() {
+            self.toast(note, true);
+        }
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick).as_millis() as u64;
         self.last_tick = now;
@@ -340,7 +356,7 @@ impl BodySorStudio {
                         self.auto_loaded_once = true;
                         self.last_game_character = Some(snap.active_character.clone());
                         self.pending_char_switch = None;
-                        self.state.active_character = snap.active_character;
+                        self.state.active_character = snap.active_character.clone();
                         self.auto_load_active_character();
                         self.version = self.version.wrapping_add(1);
                     } else if self.last_game_character.as_ref() != Some(&snap.active_character) {
@@ -374,6 +390,7 @@ impl BodySorStudio {
                 if bodysor_bridge::is_alive() {
                     bodysor_bridge::enqueue(BridgeCmd::SyncFromGame);
                 }
+                self.enforce_forced_outfit(&snap, now);
             }
         }
     }
@@ -749,6 +766,9 @@ impl BodySorStudio {
         {
             if self.modal != ModalKind::None {
                 self.execute_hit(HitAction::CloseModal);
+            } else if self.category_menu_open {
+                self.category_menu_open = false;
+                self.version = self.version.wrapping_add(1);
             } else {
                 self.execute_hit(HitAction::CloseMenu);
             }
@@ -878,154 +898,125 @@ impl BodySorStudio {
         let mx = self.last_mouse.0;
         let my = self.last_mouse.1;
 
-        // Left-anchored studio panel (~43% of viewport width) so the character stands unobstructed on the right.
-        let margin = sc(22.0, s);
-        let panel_w = ((width as f32 * 0.43).round() as i32)
-            .clamp(sc(660.0, s), (width as i32 - margin * 2).max(sc(660.0, s)));
+        // Left-anchored studio panel so the character stands unobstructed on the right.
+        let margin = sc(24.0, s);
+        let panel_w = ((width as f32 * 0.42).round() as i32)
+            .clamp(sc(680.0, s), (width as i32 - margin * 2).max(sc(680.0, s)));
         let panel_h = (height as i32 - margin * 2).max(sc(520.0, s));
         let px = margin;
         let py = margin;
+        let radius = sc(16.0, s) as f32;
 
-        fill_rect(&mut cv, px, py, panel_w, panel_h, BG_PANEL);
-        stroke_rect(&mut cv, px, py, panel_w, panel_h, BORDER);
-        fill_rect(&mut cv, px, py, panel_w, sc(3.0, s).max(2), RED);
+        // Soft shadow, then the panel itself.
+        for (k, a) in [(10.0, 10u8), (6.0, 16), (3.0, 24)] {
+            let e = sc(k, s);
+            fill_round(&mut cv, px - e, py - e + sc(4.0, s), panel_w + e * 2, panel_h + e * 2, radius + e as f32, [0, 0, 0, a]);
+        }
+        fill_round(&mut cv, px, py, panel_w, panel_h, radius, BG_PANEL);
+        stroke_round(&mut cv, px, py, panel_w, panel_h, radius, 1.0, [255, 255, 255, 18]);
 
-        // Header bar
-        let hdr_h = sc(56.0, s);
-        let hdr_y = py + sc(3.0, s);
-        fill_rect(&mut cv, px + 1, hdr_y, panel_w - 2, hdr_h, BG_RAIL);
-        fill_rect(&mut cv, px + 1, hdr_y + hdr_h, panel_w - 2, 1, BORDER);
-
-        let pad = sc(14.0, s);
-        let title_y = baseline_center(hdr_y, hdr_h, &fonts.title);
-        cv.text(&fonts.title, px + pad, title_y, "body", TEXT_PRI);
+        // Header
+        let hdr_h = sc(76.0, s);
+        let pad = sc(24.0, s);
+        let title_y = baseline_center(py, hdr_h, &fonts.title);
+        // Monogram: a thin ring with a short red stroke.
+        let mark = sc(28.0, s);
+        let mx0 = px + pad;
+        let my0 = py + (hdr_h - mark) / 2;
+        stroke_round(&mut cv, mx0, my0, mark, mark, mark as f32 / 2.0, 1.4 * s, [255, 255, 255, 70]);
+        cv.text(&fonts.heading, mx0 + sc(9.0, s), baseline_center(my0, mark, &fonts.heading), "b", TEXT_PRI);
+        let wx = mx0 + mark + sc(12.0, s);
+        cv.text(&fonts.title, wx, title_y, "body", TEXT_PRI);
         let bw = fonts.title.measure("body") as i32;
-        cv.text(&fonts.title, px + pad + bw, title_y, "SOR", RED_BRIGHT);
+        cv.text(&fonts.title, wx + bw, title_y, "SOR", TEXT_PRI);
+        let sor_w = fonts.title.measure("SOR") as i32;
+        fill_round(&mut cv, wx + bw, title_y + sc(5.0, s), sor_w, sc(2.0, s).max(2), 1.0, RED);
 
-        let sub_x = px + pad + bw + fonts.title.measure("SOR") as i32 + sc(12.0, s);
         let who = self.state.active_character.display_name();
         let bal = self.state.wallet_balance;
         let bal_txt = if self.state.settings.free_mode {
-            format!("{who}  |  Free Mode")
+            format!("{who}   ·   Free mode")
         } else {
-            format!("{who}  |  ${bal}")
+            format!("{who}   ·   ${bal}")
         };
-        cv.text(
-            &fonts.small,
-            sub_x,
-            baseline_center(hdr_y, hdr_h, &fonts.small),
-            &bal_txt,
-            TEXT_SEC,
-        );
+        let who_x = wx + bw + sor_w + sc(16.0, s);
+        cv.text(&fonts.small, who_x, baseline_center(py, hdr_h, &fonts.small), &bal_txt, TEXT_SEC);
 
-        // Header right: Preview while browsing toggle + Close button
-        let close_w = sc(30.0, s);
-        let close_h = sc(28.0, s);
-        let close_x = px + panel_w - pad - close_w;
-        let close_y = hdr_y + (hdr_h - close_h) / 2;
-        draw_button(
-            &mut cv,
-            &mut self.hits,
-            &fonts.small,
-            close_x,
-            close_y,
-            close_w,
-            close_h,
-            "X",
-            false,
-            mx >= close_x && mx < close_x + close_w && my >= close_y && my < close_y + close_h,
-            HitAction::CloseMenu,
-        );
+        // Header right: close, and the "Preview while browsing" switch.
+        let close_w = sc(36.0, s);
+        let close_x = px + panel_w - pad + sc(6.0, s) - close_w;
+        let close_y = py + (hdr_h - close_w) / 2;
+        let close_hov = mx >= close_x && mx < close_x + close_w && my >= close_y && my < close_y + close_w;
+        if close_hov {
+            fill_round(&mut cv, close_x, close_y, close_w, close_w, sc(10.0, s) as f32, BG_HOVER);
+        }
+        draw_glyph(&mut cv, Glyph::Close, (close_x + close_w / 2) as f32, (close_y + close_w / 2) as f32, sc(14.0, s) as f32, if close_hov { TEXT_PRI } else { TEXT_SEC });
+        self.hits.push(HitBox { x0: close_x, y0: close_y, x1: close_x + close_w, y1: close_y + close_w, action: HitAction::CloseMenu });
 
         let pwb_on = self.state.settings.preview_while_browsing;
-        let pwb_lbl = if pwb_on {
-            "Preview: ON"
-        } else {
-            "Preview: OFF"
-        };
-        let pwb_w = sc(112.0, s);
-        let pwb_x = close_x - pwb_w - sc(8.0, s);
-        draw_button(
-            &mut cv,
-            &mut self.hits,
-            &fonts.small,
-            pwb_x,
-            close_y,
-            pwb_w,
-            close_h,
-            pwb_lbl,
-            pwb_on,
-            mx >= pwb_x && mx < pwb_x + pwb_w && my >= close_y && my < close_y + close_h,
-            HitAction::TogglePreviewWhileBrowsing,
-        );
+        let sw_w = sc(36.0, s);
+        let sw_h = sc(20.0, s);
+        let lbl = "Preview while browsing";
+        let lbl_w = fonts.small.measure(lbl) as i32;
+        let sw_x = close_x - sc(14.0, s) - sw_w;
+        let sw_y = py + (hdr_h - sw_h) / 2;
+        let lbl_x = sw_x - sc(10.0, s) - lbl_w;
+        let pwb_hov = mx >= lbl_x - sc(6.0, s) && mx < sw_x + sw_w + sc(4.0, s) && my >= close_y && my < close_y + close_w;
+        cv.text(&fonts.small, lbl_x, baseline_center(py, hdr_h, &fonts.small), lbl, if pwb_hov || pwb_on { TEXT_PRI } else { TEXT_SEC });
+        draw_switch(&mut cv, pwb_on, sw_x, sw_y, sw_w, sw_h);
+        self.hits.push(HitBox { x0: lbl_x - sc(6.0, s), y0: close_y, x1: sw_x + sw_w + sc(4.0, s), y1: close_y + close_w, action: HitAction::TogglePreviewWhileBrowsing });
 
-        // Body area split: Left Navigation Rail (12 tabs) + Main Content
-        let foot_h = sc(46.0, s);
-        let body_y = hdr_y + hdr_h + 1;
-        let body_h = (py + panel_h - foot_h - body_y).max(sc(200.0, s));
-        let rail_w = sc(162.0, s);
+        fill_rect(&mut cv, px + pad, py + hdr_h, panel_w - pad * 2, 1, HAIRLINE);
 
-        fill_rect(&mut cv, px + 1, body_y, rail_w, body_h, BG_RAIL);
-        fill_rect(&mut cv, px + 1 + rail_w, body_y, 1, body_h, BORDER);
+        // Body: slim navigation rail + content
+        let body_y = py + hdr_h + 1;
+        let body_h = (py + panel_h - body_y - sc(12.0, s)).max(sc(200.0, s));
+        let rail_w = sc(196.0, s);
 
-        let tab_h =
-            ((body_h - sc(12.0, s)) / MainTab::ALL.len() as i32).clamp(sc(28.0, s), sc(42.0, s));
+        let tab_h = ((body_h - sc(32.0, s)) / MainTab::ALL.len() as i32).clamp(sc(32.0, s), sc(46.0, s));
         for (i, &tab) in MainTab::ALL.iter().enumerate() {
-            let ty = body_y + sc(6.0, s) + (i as i32) * tab_h;
+            let ty = body_y + sc(16.0, s) + (i as i32) * tab_h;
+            let rx0 = px + sc(12.0, s);
+            let rw = rail_w - sc(20.0, s);
+            let rh = tab_h - sc(4.0, s);
             let active = self.tab == tab;
-            let hov = mx >= px + 1 && mx < px + 1 + rail_w && my >= ty && my < ty + tab_h;
+            let hov = mx >= rx0 && mx < rx0 + rw && my >= ty && my < ty + rh;
             if active {
-                fill_rect(&mut cv, px + 1, ty + 1, rail_w - 2, tab_h - 2, BG_SELECTED);
-                fill_rect(&mut cv, px + 1, ty + 1, sc(3.0, s), tab_h - 2, RED_BRIGHT);
+                fill_round(&mut cv, rx0, ty, rw, rh, sc(10.0, s) as f32, BG_SELECTED);
             } else if hov {
-                fill_rect(&mut cv, px + 1, ty + 1, rail_w - 2, tab_h - 2, BG_HOVER);
+                fill_round(&mut cv, rx0, ty, rw, rh, sc(10.0, s) as f32, [255, 255, 255, 10]);
             }
-            let ico_sz = sc(13.0, s).max(10);
-            let ico_col = if active {
-                RED_BRIGHT
-            } else if hov {
-                TEXT_PRI
-            } else {
-                TEXT_MUTED
-            };
-            draw_tab_icon(
-                &mut cv,
-                tab,
-                px + sc(12.0, s),
-                ty + (tab_h - ico_sz) / 2,
-                ico_sz,
-                ico_col,
-            );
-            let lbl_col = if active {
-                TEXT_PRI
-            } else if hov {
-                TEXT_PRI
-            } else {
-                TEXT_SEC
-            };
+            if active {
+                let ih = sc(16.0, s);
+                fill_round(&mut cv, rx0, ty + (rh - ih) / 2, sc(3.0, s).max(2), ih, 1.5, RED);
+            }
+            let ico_sz = sc(17.0, s).max(12);
+            let ico_col = if active { TEXT_PRI } else if hov { TEXT_PRI } else { TEXT_MUTED };
+            draw_tab_icon(&mut cv, tab, rx0 + sc(16.0, s), ty + (rh - ico_sz) / 2, ico_sz, ico_col);
+            let lbl_col = if active || hov { TEXT_PRI } else { TEXT_SEC };
             draw_text_clipped(
                 &mut cv,
-                &fonts.small,
-                px + sc(32.0, s),
-                baseline_center(ty, tab_h, &fonts.small),
-                rail_w - sc(38.0, s),
+                if active { &fonts.heading } else { &fonts.body },
+                rx0 + sc(46.0, s),
+                baseline_center(ty, rh, &fonts.body),
+                rw - sc(54.0, s),
                 tab_display_label(tab),
                 lbl_col,
             );
             self.hits.push(HitBox {
-                x0: px + 1,
+                x0: rx0,
                 y0: ty,
-                x1: px + 1 + rail_w,
-                y1: ty + tab_h,
+                x1: rx0 + rw,
+                y1: ty + rh,
                 action: HitAction::SelectTab(tab),
             });
         }
 
         // Main page content area
-        let cx = px + 1 + rail_w + sc(12.0, s);
-        let cy = body_y + sc(10.0, s);
-        let cw = (px + panel_w - cx - sc(12.0, s)).max(sc(200.0, s));
-        let ch = (body_h - sc(18.0, s)).max(sc(160.0, s));
+        let cx = px + rail_w + sc(12.0, s);
+        let cy = body_y + sc(20.0, s);
+        let cw = (px + panel_w - cx - sc(24.0, s)).max(sc(200.0, s));
+        let ch = (body_h - sc(32.0, s)).max(sc(160.0, s));
 
         self.focus_state.content_start = self.hits.len();
         match self.tab {
@@ -1048,91 +1039,102 @@ impl BodySorStudio {
         self.end_list_rows();
         self.focus_state.content_end = self.hits.len();
 
-        // Footer camera bar
-        let fy = py + panel_h - foot_h;
-        fill_rect(&mut cv, px + 1, fy, panel_w - 2, foot_h - 1, BG_RAIL);
-        fill_rect(&mut cv, px + 1, fy, panel_w - 2, 1, BORDER);
-        let cbh = sc(26.0, s);
-        let cby = fy + (foot_h - cbh) / 2;
-        let mut cbx = px + pad;
-        cv.text(
-            &fonts.small,
-            cbx,
-            baseline_center(cby, cbh, &fonts.small),
-            "CAMERA",
-            TEXT_MUTED,
-        );
-        cbx += sc(56.0, s);
-        for (preset, lbl, w_p) in [
-            (CameraPreset::FullBody, "Full", sc(46.0, s)),
-            (CameraPreset::Front, "Front", sc(52.0, s)),
-            (CameraPreset::Side, "Side", sc(46.0, s)),
-            (CameraPreset::Back, "Back", sc(48.0, s)),
-            (CameraPreset::FaceCloseUp, "Face", sc(48.0, s)),
-        ] {
-            draw_button(
-                &mut cv,
-                &mut self.hits,
-                &fonts.small,
-                cbx,
-                cby,
-                w_p,
-                cbh,
-                lbl,
-                self.cam_preset == preset,
-                mx >= cbx && mx < cbx + w_p && my >= cby && my < cby + cbh,
-                HitAction::SelectCameraPreset(preset),
-            );
-            cbx += w_p + sc(4.0, s);
+        if self.category_menu_open {
+            self.paint_category_menu(&mut cv, fonts);
         }
 
-        // Right side of footer: Rotate & Zoom
-        let mut rbx = px + panel_w - pad;
-        for (lbl, act) in [
-            ("Z+", HitAction::CameraZoom(0.15)),
-            ("Z-", HitAction::CameraZoom(-0.15)),
-            ("R>", HitAction::CameraYaw(25.0)),
-            ("<R", HitAction::CameraYaw(-25.0)),
-        ] {
-            let bw = sc(34.0, s);
-            rbx -= bw;
-            draw_button(
-                &mut cv,
-                &mut self.hits,
-                &fonts.small,
-                rbx,
-                cby,
-                bw,
-                cbh,
-                lbl,
-                false,
-                mx >= rbx && mx < rbx + bw && my >= cby && my < cby + cbh,
-                act,
-            );
-            rbx -= sc(4.0, s);
+        // Floating camera bar over the lower character area.
+        {
+            let bh = sc(44.0, s);
+            let presets = [
+                (CameraPreset::FullBody, "Full"),
+                (CameraPreset::Front, "Front"),
+                (CameraPreset::Side, "Side"),
+                (CameraPreset::Back, "Back"),
+                (CameraPreset::FaceCloseUp, "Face"),
+            ];
+            let mut pw = Vec::new();
+            for (_, lbl) in presets {
+                pw.push(fonts.small.measure(lbl) as i32 + sc(24.0, s));
+            }
+            let ib = sc(36.0, s);
+            let inner_pad = sc(6.0, s);
+            let bar_w: i32 = pw.iter().sum::<i32>() + ib * 4 + sc(28.0, s) + inner_pad * 2;
+            let area_x0 = px + panel_w;
+            let bx = area_x0 + ((width as i32 - area_x0) - bar_w) / 2;
+            let by = height as i32 - margin - bh;
+            for (k, a) in [(6.0, 14u8), (3.0, 22)] {
+                let e = sc(k, s);
+                fill_round(&mut cv, bx - e, by - e + sc(3.0, s), bar_w + e * 2, bh + e * 2, bh as f32 / 2.0 + e as f32, [0, 0, 0, a]);
+            }
+            fill_round(&mut cv, bx, by, bar_w, bh, bh as f32 / 2.0, [16, 16, 18, 236]);
+            stroke_round(&mut cv, bx, by, bar_w, bh, bh as f32 / 2.0, 1.0, [255, 255, 255, 20]);
+            let mut ix = bx + inner_pad;
+            let iy = by + (bh - ib) / 2;
+            let icon_btn = |cv: &mut Canvas, hits: &mut Vec<HitBox>, ix: i32, g: Glyph, action: HitAction| {
+                let hov = mx >= ix && mx < ix + ib && my >= iy && my < iy + ib;
+                if hov {
+                    fill_round(cv, ix, iy, ib, ib, ib as f32 / 2.0, BG_HOVER);
+                }
+                draw_glyph(cv, g, (ix + ib / 2) as f32, (iy + ib / 2) as f32, sc(16.0, s) as f32, if hov { TEXT_PRI } else { TEXT_SEC });
+                hits.push(HitBox { x0: ix, y0: iy, x1: ix + ib, y1: iy + ib, action });
+            };
+            icon_btn(&mut cv, &mut self.hits, ix, Glyph::RotateLeft, HitAction::CameraYaw(-25.0));
+            ix += ib;
+            icon_btn(&mut cv, &mut self.hits, ix, Glyph::RotateRight, HitAction::CameraYaw(25.0));
+            ix += ib + sc(6.0, s);
+            fill_rect(&mut cv, ix, by + sc(13.0, s), 1, bh - sc(26.0, s), [255, 255, 255, 28]);
+            ix += sc(8.0, s);
+            for (k, (preset, lbl)) in presets.iter().enumerate() {
+                let w_p = pw[k];
+                let active = self.cam_preset == *preset;
+                let hov = mx >= ix && mx < ix + w_p && my >= iy && my < iy + ib;
+                if active {
+                    fill_round(&mut cv, ix, iy, w_p, ib, ib as f32 / 2.0, [255, 255, 255, 26]);
+                } else if hov {
+                    fill_round(&mut cv, ix, iy, w_p, ib, ib as f32 / 2.0, [255, 255, 255, 12]);
+                }
+                let tw = fonts.small.measure(lbl) as i32;
+                cv.text(&fonts.small, ix + (w_p - tw) / 2, baseline_center(iy, ib, &fonts.small), lbl, if active { TEXT_PRI } else { TEXT_SEC });
+                if active {
+                    fill_round(&mut cv, ix + w_p / 2 - sc(6.0, s), iy + ib - sc(5.0, s), sc(12.0, s), sc(2.0, s).max(2), 1.0, RED);
+                }
+                self.hits.push(HitBox { x0: ix, y0: iy, x1: ix + w_p, y1: iy + ib, action: HitAction::SelectCameraPreset(*preset) });
+                ix += w_p;
+            }
+            ix += sc(6.0, s);
+            fill_rect(&mut cv, ix, by + sc(13.0, s), 1, bh - sc(26.0, s), [255, 255, 255, 28]);
+            ix += sc(8.0, s);
+            icon_btn(&mut cv, &mut self.hits, ix, Glyph::Minus, HitAction::CameraZoom(-0.15));
+            ix += ib;
+            icon_btn(&mut cv, &mut self.hits, ix, Glyph::Plus, HitAction::CameraZoom(0.15));
         }
+
 
         // Toast banner
         if let Some((ref msg, is_err, _)) = self.toast {
             let tw = (fonts.body.measure(msg) as i32 + sc(28.0, s)).min(panel_w - sc(40.0, s));
             let th = sc(34.0, s);
             let tx = px + (panel_w - tw) / 2;
-            let ty = fy - th - sc(10.0, s);
-            fill_rect(
+            let ty = py + panel_h - th - sc(20.0, s);
+            fill_round(
                 &mut cv,
                 tx,
                 ty,
                 tw,
                 th,
+                (th as f32) / 2.0,
                 if is_err { RED_DIM } else { BG_ELEVATED },
             );
-            stroke_rect(
+            stroke_round(
                 &mut cv,
                 tx,
                 ty,
                 tw,
                 th,
-                if is_err { RED_BRIGHT } else { GREEN },
+                (th as f32) / 2.0,
+                1.0,
+                if is_err { [220, 70, 80, 140] } else { [255, 255, 255, 22] },
             );
             draw_text_clipped(
                 &mut cv,
@@ -1186,11 +1188,11 @@ impl BodySorStudio {
         let my = self.last_mouse.1;
         fill_rect(cv, px, py, pw, ph, MODAL_SCRIM);
         let mw = sc(390.0, s).min(pw - sc(32.0, s));
-        let mh = sc(168.0, s);
+        let mh = sc(188.0, s);
         let x = px + (pw - mw) / 2;
         let y = py + (ph - mh) / 2;
-        fill_rect(cv, x, y, mw, mh, BG_PANEL);
-        stroke_rect(cv, x, y, mw, mh, BORDER_RED);
+        fill_round(cv, x, y, mw, mh, sc(16.0, s) as f32, BG_PANEL);
+        stroke_round(cv, x, y, mw, mh, sc(16.0, s) as f32, 1.0, [255, 255, 255, 22]);
 
         let (title, desc, has_input, confirm_lbl) = match &self.modal {
             ModalKind::ConfirmPurchaseItem(id) => {
@@ -1225,8 +1227,26 @@ impl BodySorStudio {
                     "Confirm Buy",
                 )
             }
+            ModalKind::ConfirmBuyAll(scope) => {
+                let (ids, cost) = self.buy_all_quote(*scope);
+                let what = match scope {
+                    0 => "in this category",
+                    1 => "in this section",
+                    _ => "in the whole catalog",
+                };
+                (
+                    "Buy everything?".to_string(),
+                    format!(
+                        "Unlock {} pieces {what} for ${cost}? Your balance is ${}. Nothing is worn until you choose it.",
+                        ids.len(),
+                        self.state.wallet_balance
+                    ),
+                    false,
+                    "Buy all",
+                )
+            }
             ModalKind::NewOutfitName => (
-                "Save Custom Outfit".to_string(),
+                "Save to clothing bag".to_string(),
                 "Enter a name for your custom outfit:".to_string(),
                 true,
                 "Save",
@@ -1266,21 +1286,30 @@ impl BodySorStudio {
 
         let pad = sc(16.0, s);
         cv.text(&fonts.heading, x + pad, y + sc(14.0, s), &title, TEXT_PRI);
-        draw_text_clipped(
-            cv,
-            &fonts.small,
-            x + pad,
-            y + sc(42.0, s),
-            mw - pad * 2,
-            &desc,
-            TEXT_SEC,
-        );
+        let desc_w = mw - pad * 2;
+        let mut line = String::new();
+        let mut lines: Vec<String> = Vec::new();
+        for word in desc.split_whitespace() {
+            let trial = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+            if fonts.small.measure(&trial) as i32 > desc_w && !line.is_empty() {
+                lines.push(line);
+                line = word.to_string();
+            } else {
+                line = trial;
+            }
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+        for (i, ln) in lines.iter().take(3).enumerate() {
+            cv.text(&fonts.small, x + pad, y + sc(42.0, s) + i as i32 * sc(18.0, s), ln, TEXT_SEC);
+        }
 
         if has_input {
             let iy = y + sc(70.0, s);
             let ih = sc(32.0, s);
-            fill_rect(cv, x + pad, iy, mw - pad * 2, ih, BG_SURFACE);
-            stroke_rect(cv, x + pad, iy, mw - pad * 2, ih, BORDER_RED);
+            fill_round(cv, x + pad, iy, mw - pad * 2, ih, sc(8.0, s) as f32, BG_SURFACE);
+            stroke_round(cv, x + pad, iy, mw - pad * 2, ih, sc(8.0, s) as f32, 1.0, [255, 255, 255, 28]);
             let disp = if matches!(
                 self.modal,
                 ModalKind::AdminPinEntry | ModalKind::AdminSetPin

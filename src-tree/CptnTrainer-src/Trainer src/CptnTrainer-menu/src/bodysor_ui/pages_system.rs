@@ -25,7 +25,7 @@ fn draw_scrollbar(
     let thumb_h = ((h * visible as i32) / total as i32).max(sc(20.0, s));
     let max_scroll = total.saturating_sub(visible).max(1);
     let thumb_y = y + ((h - thumb_h) * offset.min(max_scroll) as i32) / max_scroll as i32;
-    fill_rect(cv, sb_x, thumb_y, sc(3.0, s), thumb_h, RED_DIM);
+    fill_round(cv, sb_x, thumb_y, sc(3.0, s).max(2), thumb_h, 1.5, [255, 255, 255, 46]);
 }
 
 impl BodySorStudio {
@@ -44,38 +44,24 @@ impl BodySorStudio {
         let pad = sc(12.0, s);
         let top_h = sc(32.0, s);
 
-        // Character switcher + Save Current Appearance button
-        let mut bx = x;
-        let sw_w = sc(96.0, s);
-        draw_button(
-            cv,
-            &mut self.hits,
-            &fonts.small,
-            bx,
-            y,
-            sw_w,
-            top_h,
-            "Jason",
-            self.state.active_character == CharacterId::Jason,
-            mx >= bx && mx < bx + sw_w && my >= y && my < y + top_h,
-            HitAction::SwitchCharacter(CharacterId::Jason),
-        );
-        bx += sw_w + sc(6.0, s);
-        draw_button(
-            cv,
-            &mut self.hits,
-            &fonts.small,
-            bx,
-            y,
-            sw_w,
-            top_h,
-            "Lucia",
-            self.state.active_character == CharacterId::Lucia,
-            mx >= bx && mx < bx + sw_w && my >= y && my < y + top_h,
-            HitAction::SwitchCharacter(CharacterId::Lucia),
-        );
+        // Character switch as a quiet segmented control.
+        let seg_w = sc(150.0, s);
+        fill_round(cv, x, y, seg_w, top_h, sc(10.0, s) as f32, BG_SURFACE);
+        let half = seg_w / 2;
+        for (i, (cid, label)) in [(CharacterId::Jason, "Jason"), (CharacterId::Lucia, "Lucia")].iter().enumerate() {
+            let bx = x + i as i32 * half;
+            let active = self.state.active_character == *cid;
+            let hov = mx >= bx && mx < bx + half && my >= y && my < y + top_h;
+            if active {
+                fill_round(cv, bx + sc(3.0, s), y + sc(3.0, s), half - sc(6.0, s), top_h - sc(6.0, s), sc(8.0, s) as f32, BG_HOVER);
+            }
+            let tw = fonts.small.measure(label) as i32;
+            cv.text(&fonts.small, bx + (half - tw) / 2, baseline_center(y, top_h, &fonts.small), label, if active || hov { TEXT_PRI } else { TEXT_MUTED });
+            self.hits.push(HitBox { x0: bx, y0: y, x1: bx + half, y1: y + top_h, action: HitAction::SwitchCharacter(cid.clone()) });
+        }
 
-        let sv_w = sc(170.0, s);
+        let sv_lbl = "Save current look";
+        let sv_w = fonts.small.measure(sv_lbl) as i32 + sc(28.0, s);
         let sv_x = x + w - sv_w;
         draw_button(
             cv,
@@ -85,7 +71,7 @@ impl BodySorStudio {
             y,
             sv_w,
             top_h,
-            "+ Save Current Appearance",
+            sv_lbl,
             true,
             mx >= sv_x && mx < sv_x + sv_w && my >= y && my < y + top_h,
             HitAction::SaveCharPrompt,
@@ -93,8 +79,6 @@ impl BodySorStudio {
 
         let list_y = y + top_h + sc(10.0, s);
         let list_h = (y + h - list_y).max(sc(80.0, s));
-        fill_rect(cv, x, list_y, w, list_h, BG_SURFACE);
-        stroke_rect(cv, x, list_y, w, list_h, BORDER);
 
         let snaps = self.state.active_profile().saved_appearances.clone();
         if snaps.is_empty() {
@@ -118,14 +102,9 @@ impl BodySorStudio {
             self.begin_list_row(scroll + slot);
             let ry = list_y + (slot as i32) * row_h;
             let hov = mx >= x && mx < x + w && my >= ry && my < ry + row_h;
-            fill_rect(
-                cv,
-                x + 1,
-                ry + 1,
-                w - 2,
-                row_h - 2,
-                if hov { BG_HOVER } else { BG_SURFACE },
-            );
+            if hov {
+                fill_round(cv, x, ry + sc(2.0, s), w, row_h - sc(4.0, s), sc(10.0, s) as f32, [255, 255, 255, 9]);
+            }
 
             let del_w = sc(72.0, s);
             let load_w = sc(84.0, s);
@@ -133,7 +112,7 @@ impl BodySorStudio {
             let by = ry + sc(17.0, s);
             let del_x = x + w - pad - del_w;
             let load_x = del_x - load_w - sc(6.0, s);
-            draw_button(
+            draw_quiet_button(
                 cv,
                 &mut self.hits,
                 &fonts.small,
@@ -142,11 +121,11 @@ impl BodySorStudio {
                 load_w,
                 bh,
                 "Load",
-                true,
                 mx >= load_x && mx < load_x + load_w && my >= by && my < by + bh,
+                TEXT_PRI,
                 HitAction::LoadSavedChar(snap.id.clone()),
             );
-            draw_button(
+            draw_quiet_button(
                 cv,
                 &mut self.hits,
                 &fonts.small,
@@ -155,8 +134,8 @@ impl BodySorStudio {
                 del_w,
                 bh,
                 "Delete",
-                false,
                 mx >= del_x && mx < del_x + del_w && my >= by && my < by + bh,
+                TEXT_SEC,
                 HitAction::DeleteSavedChar(snap.id.clone()),
             );
 
@@ -174,7 +153,7 @@ impl BodySorStudio {
                 TEXT_PRI,
             );
             let sub = format!(
-                "{worn_n} equipped items  -  {morph_n} morph sliders  -  Height {:.0}%",
+                "{worn_n} pieces  ·  {morph_n} sliders  ·  Height {:.0}%",
                 snap.height_pct
             );
             draw_text_clipped(
@@ -202,14 +181,13 @@ impl BodySorStudio {
         let mx = self.last_mouse.0;
         let my = self.last_mouse.1;
         let pad = sc(14.0, s);
-        let row_h = sc(56.0, s);
-        let gap = sc(8.0, s);
+        let row_h = sc(68.0, s);
         let mut ry = y;
 
         let rows: Vec<(&str, &str, String, bool, HitAction)> = vec![
             (
-                "Preview While Browsing",
-                "Show items on your character immediately while browsing; click once more to wear.",
+                "Preview while browsing",
+                "Show a piece on your character while you browse. Click again to wear it.",
                 if self.state.settings.preview_while_browsing {
                     "ON".into()
                 } else {
@@ -219,8 +197,8 @@ impl BodySorStudio {
                 HitAction::TogglePreviewWhileBrowsing,
             ),
             (
-                "Free Mode (Sandbox)",
-                "Unlock and equip store items and outfits without deducting studio balance.",
+                "Free mode",
+                "Buy and wear store pieces without spending your balance.",
                 if self.state.settings.free_mode {
                     "ON".into()
                 } else {
@@ -230,8 +208,15 @@ impl BodySorStudio {
                 HitAction::ToggleFreeMode,
             ),
             (
-                "Menu Toggle Key",
-                "Press to rebind the key that opens and closes bodySOR (default F3).",
+                "Keep this outfit on",
+                "Put your outfit back on if the game changes it. Pauses in cutscenes.",
+                if self.state.settings.force_outfit { "ON".into() } else { "OFF".into() },
+                self.state.settings.force_outfit,
+                HitAction::ToggleForceOutfit,
+            ),
+            (
+                "Menu key",
+                "Change the key that opens and closes bodySOR. Default is F3.",
                 if self.rebinding_open_key {
                     "Press any key...".into()
                 } else {
@@ -241,68 +226,52 @@ impl BodySorStudio {
                 HitAction::StartRebindOpenKey,
             ),
             (
-                "Save & Backups",
-                "Appearance, wardrobe, and sliders auto-save with rolling backups on every change.",
-                "Save Now".into(),
+                "Save and backups",
+                "Every change is saved, with backups kept in case something goes wrong.",
+                "Save now".into(),
                 false,
                 HitAction::ManualSave,
             ),
             (
                 "Import from viseSOR",
-                "Import saved Jason & Lucia body shape sliders from viseSOR and apply them live.",
-                "Import Now".into(),
+                "Bring over Jason and Lucia body sliders saved by viseSOR.",
+                "Import".into(),
                 false,
                 HitAction::RunViseSorMigration,
             ),
             (
-                "Diagnostic Report (Ctrl+Shift+F9)",
-                "Save a sanitized log of dressing, slider, and camera steps to your reports folder.",
-                "Save Report".into(),
+                "Troubleshooting report",
+                "Save a report of crashes and clothing problems you can send.",
+                "Save report".into(),
                 false,
                 HitAction::SaveDebugReport,
             ),
         ];
 
-        for (title, desc, btn_lbl, primary, act) in rows {
-            fill_rect(cv, x, ry, w, row_h, BG_SURFACE);
-            stroke_rect(cv, x, ry, w, row_h, BORDER);
-            let bw = sc(126.0, s);
-            let bh = sc(30.0, s);
-            let bx = x + w - pad - bw;
+        for (i, (title, desc, btn_lbl, primary, act)) in rows.into_iter().enumerate() {
+            let hov = mx >= x && mx < x + w && my >= ry && my < ry + row_h;
+            if i > 0 {
+                fill_rect(cv, x, ry, w, 1, HAIRLINE);
+            }
+            let is_toggle = matches!(act, HitAction::TogglePreviewWhileBrowsing | HitAction::ToggleFreeMode | HitAction::ToggleForceOutfit);
+            let bw = if is_toggle { sc(40.0, s) } else { (fonts.small.measure(&btn_lbl) as i32 + sc(28.0, s)).max(sc(96.0, s)) };
+            let bh = if is_toggle { sc(22.0, s) } else { sc(34.0, s) };
+            let bx = x + w - bw;
             let by = ry + (row_h - bh) / 2;
             let max_tw = (bx - x - sc(24.0, s)).max(sc(100.0, s));
-            draw_text_clipped(
-                cv,
-                &fonts.heading,
-                x + pad,
-                ry + sc(10.0, s),
-                max_tw,
-                title,
-                TEXT_PRI,
-            );
-            draw_text_clipped(
-                cv,
-                &fonts.small,
-                x + pad,
-                ry + sc(32.0, s),
-                max_tw,
-                desc,
-                TEXT_SEC,
-            );
-            draw_button(
-                cv,
-                &mut self.hits,
-                &fonts.small,
-                bx,
-                by,
-                bw,
-                bh,
-                &btn_lbl,
-                primary,
-                mx >= bx && mx < bx + bw && my >= by && my < by + bh,
-                act,
-            );
-            ry += row_h + gap;
+            draw_text_clipped(cv, &fonts.body, x, ry + sc(24.0, s), max_tw, title, TEXT_PRI);
+            draw_text_clipped(cv, &fonts.small, x, ry + sc(46.0, s), max_tw, desc, TEXT_MUTED);
+            if is_toggle {
+                draw_switch(cv, primary, bx, by, bw, bh);
+                self.hits.push(HitBox { x0: x, y0: ry, x1: x + w, y1: ry + row_h, action: act });
+            } else {
+                let bh_hov = hov && mx >= bx;
+                fill_round(cv, bx, by, bw, bh, sc(9.0, s) as f32, if primary { RED } else if bh_hov { BG_HOVER } else { BG_ELEVATED });
+                let tw = fonts.small.measure(&btn_lbl) as i32;
+                cv.text(&fonts.small, bx + (bw - tw) / 2, baseline_center(by, bh, &fonts.small), &btn_lbl, TEXT_PRI);
+                self.hits.push(HitBox { x0: bx, y0: by, x1: bx + bw, y1: by + bh, action: act });
+            }
+            ry += row_h;
         }
     }
 
@@ -322,19 +291,7 @@ impl BodySorStudio {
 
         // Lock / Unlock header card
         let hdr_h = sc(54.0, s);
-        fill_rect(cv, x, y, w, hdr_h, BG_SURFACE);
-        stroke_rect(
-            cv,
-            x,
-            y,
-            w,
-            hdr_h,
-            if self.state.admin.unlocked {
-                BORDER_RED
-            } else {
-                BORDER
-            },
-        );
+        fill_round(cv, x, y, w, hdr_h, sc(12.0, s) as f32, BG_SURFACE);
 
         let unlocked = self.state.admin.unlocked;
         let has_pin = self.state.admin.pin.is_some();
@@ -420,32 +377,19 @@ impl BodySorStudio {
         let tab_y = y + hdr_h + sc(8.0, s);
         let tab_h = sc(28.0, s);
         let mut bx = x;
-        for (st, lbl, bw) in [
-            (AdminSubTab::Items, "Catalog Items", sc(116.0, s)),
-            (AdminSubTab::Player, "Player & Outfits", sc(124.0, s)),
-            (AdminSubTab::Limits, "Slider Limits", sc(108.0, s)),
-            (AdminSubTab::AuditLog, "Audit Log", sc(96.0, s)),
+        for (st, lbl) in [
+            (AdminSubTab::Items, "Catalog items"),
+            (AdminSubTab::Player, "Player & outfits"),
+            (AdminSubTab::Limits, "Slider limits"),
+            (AdminSubTab::AuditLog, "Audit log"),
         ] {
-            draw_button(
-                cv,
-                &mut self.hits,
-                &fonts.small,
-                bx,
-                tab_y,
-                bw,
-                tab_h,
-                lbl,
-                self.admin_subtab == st,
-                mx >= bx && mx < bx + bw && my >= tab_y && my < tab_y + tab_h,
-                HitAction::SelectAdminSubTab(st),
-            );
-            bx += bw + sc(5.0, s);
+            let hov = mx >= bx && mx < bx + fonts.body.measure(lbl) as i32 + sc(16.0, s) && my >= tab_y && my < tab_y + tab_h;
+            let used = draw_underline_tab(cv, &mut self.hits, &fonts.body, bx, tab_y, tab_h + sc(6.0, s), lbl, self.admin_subtab == st, hov, s, HitAction::SelectAdminSubTab(st));
+            bx += used + sc(22.0, s);
         }
 
-        let body_y = tab_y + tab_h + sc(8.0, s);
+        let body_y = tab_y + tab_h + sc(28.0, s);
         let body_h = (y + h - body_y).max(sc(80.0, s));
-        fill_rect(cv, x, body_y, w, body_h, BG_SURFACE);
-        stroke_rect(cv, x, body_y, w, body_h, BORDER);
 
         match self.admin_subtab {
             AdminSubTab::Items => {
@@ -475,7 +419,7 @@ impl BodySorStudio {
                     let mut rx = x + w - pad;
                     let pw = sc(64.0, s);
                     rx -= pw;
-                    draw_button(
+                    draw_quiet_button(
                         cv,
                         &mut self.hits,
                         &fonts.small,
@@ -484,12 +428,12 @@ impl BodySorStudio {
                         pw,
                         bh,
                         "Price",
-                        false,
                         mx >= rx && mx < rx + pw && my >= by && my < by + bh,
+                        TEXT_SEC,
                         HitAction::AdminEditItemPricePrompt(it.id),
                     );
                     rx -= sc(76.0, s) + sc(4.0, s);
-                    draw_button(
+                    draw_quiet_button(
                         cv,
                         &mut self.hits,
                         &fonts.small,
@@ -498,12 +442,12 @@ impl BodySorStudio {
                         sc(76.0, s),
                         bh,
                         if it.featured { "Featured" } else { "Feature" },
-                        it.featured,
                         mx >= rx && mx < rx + sc(76.0, s) && my >= by && my < by + bh,
+                        if it.featured { TEXT_PRI } else { TEXT_MUTED },
                         HitAction::AdminToggleItemFeatured(it.id),
                     );
                     rx -= sc(76.0, s) + sc(4.0, s);
-                    draw_button(
+                    draw_quiet_button(
                         cv,
                         &mut self.hits,
                         &fonts.small,
@@ -512,8 +456,8 @@ impl BodySorStudio {
                         sc(76.0, s),
                         bh,
                         if it.enabled { "Enabled" } else { "Disabled" },
-                        it.enabled,
                         mx >= rx && mx < rx + sc(76.0, s) && my >= by && my < by + bh,
+                        if it.enabled { TEXT_PRI } else { TEXT_MUTED },
                         HitAction::AdminToggleItemEnabled(it.id),
                     );
                     let max_tw = (rx - x - sc(20.0, s)).max(sc(80.0, s));
@@ -582,7 +526,7 @@ impl BodySorStudio {
                     &fonts.small,
                     x + pad,
                     ry,
-                    "GRANT PRE-MADE OUTFITS",
+                    "Outfit sets",
                     TEXT_MUTED,
                 );
                 ry += sc(20.0, s);
@@ -620,7 +564,7 @@ impl BodySorStudio {
                     );
                     let gw = sc(88.0, s);
                     let gx = x + w - pad - gw;
-                    draw_button(
+                    draw_quiet_button(
                         cv,
                         &mut self.hits,
                         &fonts.small,
@@ -629,8 +573,8 @@ impl BodySorStudio {
                         gw,
                         bh,
                         if owned { "Owned" } else { "Grant" },
-                        !owned,
                         mx >= gx && mx < gx + gw && my >= ry && my < ry + row_h,
+                        if owned { TEXT_MUTED } else { TEXT_PRI },
                         HitAction::AdminGrantOutfit(o.id),
                     );
                     ry += row_h;
