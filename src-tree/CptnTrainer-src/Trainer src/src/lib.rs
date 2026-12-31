@@ -104,14 +104,121 @@ fn host_is_launcher() -> bool {
 
 /// The loader's entry: starts the trainer's thread and returns — everything
 /// after runs there, out of the loader's lock.
-#[unsafe(no_mangle)]
-#[cfg(not(feature = "winmac-native"))]
 /// Unique PE export marker so installers can tell bodySOR apart from viseSOR and other mods.
 #[unsafe(no_mangle)]
 pub extern "C" fn bodysor_mod_id() -> u32 {
     0x6253_4F52
 }
 
+/// Marker indicating this v0.11+ SOR proxy automatically loads sibling SOR mods from `mods/`.
+#[unsafe(no_mangle)]
+pub extern "C" fn sor_sibling_loader_v1() -> u32 {
+    1
+}
+
+/// Always-on early runtime diagnostic log in `%LOCALAPPDATA%\bodySOR\runtime.log`.
+pub(crate) fn runtime_log(msg: &str) {
+    let dir = std::env::var_os("LOCALAPPDATA")
+        .map(|d| std::path::PathBuf::from(d).join("bodySOR"))
+        .unwrap_or_else(|| std::env::temp_dir().join("bodySOR"));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("runtime.log");
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        use std::io::Write;
+        let _ = writeln!(f, "[{ts}] {msg}");
+    }
+}
+
+/// Returns the full path of this loaded DLL module.
+pub(crate) fn current_module_path() -> Option<std::path::PathBuf> {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleFileNameW, GetModuleHandleExW,
+    };
+    let mut me = std::ptr::null_mut();
+    let ok = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            bodysor_mod_id as *const u16,
+            &mut me,
+        )
+    };
+    if ok == 0 || me.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 1024];
+    let len = unsafe { GetModuleFileNameW(me, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 || len >= buf.len() {
+        return None;
+    }
+    Some(std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+}
+
+/// True if `path` is a SOR DLL (ours, viseSOR, or a legacy dual-proxy SOR build).
+/// Used to prevent `*.orig.dll` proxy chain-loading from recursing into a SOR DLL.
+pub(crate) fn is_any_sor_binary(path: &std::path::Path) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+    has(b"bodysor_mod_id")
+        || has(b"visesor_mod_id")
+        || has(b"sor_sibling_loader_v1")
+        || (has(b"timeBeginPeriod") && has(b"GetFileVersionInfoW"))
+}
+
+/// Loads sibling `mods\viseSOR.dll` if present beside the game exe so both SOR mods
+/// always run when this DLL is loaded as the game's `winmm.dll` or `version.dll` proxy.
+fn load_sibling_sor_mods() {
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
+    let Some(me) = current_module_path() else {
+        runtime_log("sibling: could not resolve current_module_path");
+        return;
+    };
+    let Some(dir) = me.parent() else { return };
+    // If loaded as an .asi plugin from plugins/, the ASI loader loads sibling plugins directly.
+    if dir
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("plugins"))
+    {
+        runtime_log("sibling: loaded via plugins/ ASI loader — skipping proxy sibling load");
+        return;
+    }
+    let game_root = if dir
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("bodySOR") || n.to_string_lossy().eq_ignore_ascii_case("mods"))
+    {
+        dir.parent().unwrap_or(dir)
+    } else {
+        dir
+    };
+    let sibling = game_root.join("viseSOR").join("viseSOR.dll");
+    if !sibling.is_file() {
+        runtime_log(&format!("sibling: {} not present", sibling.display()));
+        return;
+    }
+    let wide: Vec<u16> = sibling
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let h = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+    if h.is_null() {
+        let err = unsafe { GetLastError() };
+        runtime_log(&format!("sibling: LoadLibraryExW({}) FAILED err={err}", sibling.display()));
+    } else {
+        runtime_log(&format!("sibling: LoadLibraryExW({}) OK handle={h:?}", sibling.display()));
+    }
+}
+
+#[unsafe(no_mangle)]
+#[cfg(not(feature = "winmac-native"))]
 pub unsafe extern "system" fn DllMain(
     _instance: HINSTANCE,
     reason: u32,
@@ -134,7 +241,12 @@ pub unsafe extern "system" fn DllMain(
                 // here — a mods chain, a manual inject — the trainer stays
                 // asleep in it. (The winmm face keeps serving its forwards:
                 // they resolve lazily, the host loses nothing.)
+                let pid = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessId() };
+                let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+                let dll = current_module_path().map(|p| p.display().to_string()).unwrap_or_default();
+                runtime_log(&format!("startup: pid={pid} exe={exe} dll={dll}"));
                 if host_is_launcher() {
+                    runtime_log("host is a launcher — staying asleep");
                     overlay::log("host is a launcher — the trainer stays asleep");
                     return;
                 }
@@ -153,9 +265,13 @@ pub unsafe extern "system" fn DllMain(
                 .collect();
                 let held = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
                 if held.is_null() || unsafe { GetLastError() } == 183 {
+                    runtime_log("guard mutex already held — backing out (sibling check still runs)");
+                    load_sibling_sor_mods();
                     return;
                 }
                 GUARD.store(held as usize, std::sync::atomic::Ordering::Relaxed);
+                runtime_log("guard mutex acquired — loading sibling SOR mods and starting overlay::run()");
+                load_sibling_sor_mods();
                 // This run's session in the log, before its first line.
                 cptn_trainer_menu::logfile::begin_session();
                 // Coexistence: bodySOR never touches viseSOR or VISE plugins.

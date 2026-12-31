@@ -14,6 +14,7 @@
 
 fn main() {
     println!("cargo:rustc-link-arg=/export:bodysor_mod_id");
+    println!("cargo:rustc-link-arg=/export:sor_sibling_loader_v1");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
         || std::env::var_os("CARGO_FEATURE_WINMAC_NATIVE").is_some()
     {

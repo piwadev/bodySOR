@@ -267,17 +267,37 @@ pub(crate) fn resolve() {
     // correct answer, and a zero one means "not yet" - never a
     // half-resolved table.
     let fallback = unanswered as *const () as usize;
-    let mut dir = [0u16; 260];
-    // SAFETY: `dir` is room for the system's directory path.
-    let len = unsafe { GetSystemDirectoryW(dir.as_mut_ptr(), dir.len() as u32) } as usize;
     let mut module = std::ptr::null_mut();
-    if len != 0 && len < dir.len() {
-        let mut path = dir[..len].to_vec();
-        for c in "\\winmm.dll\0".encode_utf16() {
-            path.push(c);
+    if let Some(me) = crate::current_module_path() {
+        if let Some(dir) = me.parent() {
+            let orig = dir.join("winmm.orig.dll");
+            if orig.is_file() {
+                if crate::is_any_sor_binary(&orig) {
+                    crate::runtime_log("winmm_proxy: skipping winmm.orig.dll because it is a SOR binary (preventing recursion)");
+                } else {
+                    use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
+                    let w: Vec<u16> = orig
+                        .as_os_str()
+                        .to_string_lossy()
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    module = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+                    crate::runtime_log(&format!("winmm_proxy: chain-load winmm.orig.dll -> handle={module:?}"));
+                }
+            }
         }
-        // SAFETY: the absolute path of the system's own winmm.
-        module = unsafe { LoadLibraryW(path.as_ptr()) };
+    }
+    if module.is_null() {
+        let mut dir = [0u16; 260];
+        let len = unsafe { GetSystemDirectoryW(dir.as_mut_ptr(), dir.len() as u32) } as usize;
+        if len != 0 && len < dir.len() {
+            let mut path = dir[..len].to_vec();
+            for c in "\\winmm.dll\0".encode_utf16() {
+                path.push(c);
+            }
+            module = unsafe { LoadLibraryW(path.as_ptr()) };
+        }
     }
     if module.is_null() {
         // The system's winmm cannot be had at all - every export is a

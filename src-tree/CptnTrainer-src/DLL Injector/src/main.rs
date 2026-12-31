@@ -1547,10 +1547,59 @@ fn is_our_dll(path: &Path) -> bool {
     if exports.iter().any(|n| n == "visesor_mod_id") {
         return false;
     }
-    // Legacy migration (v0.09 or older bodySOR before bodysor_mod_id existed):
     exports.iter().any(|n| n == "timeBeginPeriod")
         && exports.iter().any(|n| n == "GetFileVersionInfoW")
         && bytes_contain(&bytes, b"bodySOR-running-")
+}
+
+fn is_other_sor_dll(path: &Path) -> bool {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    let exports = pe_export_names(&bytes);
+    if exports.iter().any(|n| n == "visesor_mod_id") {
+        return true;
+    }
+    if exports.iter().any(|n| n == "bodysor_mod_id") {
+        return false;
+    }
+    exports.iter().any(|n| n == "timeBeginPeriod")
+        && exports.iter().any(|n| n == "GetFileVersionInfoW")
+        && !bytes_contain(&bytes, b"bodySOR-running-")
+}
+
+fn is_sibling_aware_sor_proxy(path: &Path) -> bool {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    let exports = pe_export_names(&bytes);
+    exports.iter().any(|n| n == "sor_sibling_loader_v1")
+}
+
+/// True when the game folder already has an ASI/VISE loader (`xinput1_4.dll`,
+/// `ViceHook.dll`, `vise_core.dll`, or `dinput8.dll`) and a `plugins/` folder.
+fn has_existing_asi_loader(dir: &Path) -> bool {
+    dir.join("plugins").is_dir()
+        && ["xinput1_4.dll", "ViceHook.dll", "vise_core.dll", "dinput8.dll"]
+            .iter()
+            .any(|name| dir.join(name).is_file())
+}
+
+/// Copies `src` to `dst` and verifies exact byte size, FNV hash, and > 500 KB sanity size.
+fn copy_and_verify_dll(src: &Path, dst: &Path) -> Result<(), String> {
+    let expected = std::fs::read(src).map_err(|e| format!("could not read trainer DLL: {e}"))?;
+    if expected.len() < 500_000 {
+        return Err(format!(
+            "refusing to install suspiciously small trainer DLL ({} bytes < 500 KB)",
+            expected.len()
+        ));
+    }
+    let expected_hash = fnv(&expected);
+    if dst.is_file() {
+        let _ = take_out(dst);
+    }
+    std::fs::copy(src, dst).map_err(|e| format!("could not copy to {}: {e}", dst.display()))?;
+    let written = std::fs::read(dst).map_err(|e| format!("could not verify {}: {e}", dst.display()))?;
+    if written.len() != expected.len() || fnv(&written) != expected_hash {
+        return Err(format!("verification mismatch after writing {}", dst.display()));
+    }
+    Ok(())
 }
 
 /// Lists detected proxy DLLs, mods, and ASI plugins in `dir` for debug reports.
@@ -1710,33 +1759,51 @@ fn sweep_aside(dir: &Path) {
 /// update over a copy of ours, nothing at all over a foreign mod's —
 /// the log line says which. Never a hard error: the mods copy is the
 /// install's spine, the proxies are its redundancy.
-/// Drops bodySOR's dedicated `version.dll` proxy beside the exe.
-/// If another mod already placed `version.dll`, backs it up to `version.orig.dll`
-/// so `version_proxy.rs` chain-loads it automatically instead of disabling it.
+/// Places or updates a SOR proxy (`winmm.dll` / `version.dll`) beside the exe.
+/// - If a v0.11+ sibling-aware viseSOR proxy is already there, leaves it in place (it loads `mods/bodySOR.dll`).
+/// - If a legacy viseSOR proxy (pre-v0.11) is there, preserves it in `mods/viseSOR.dll` (if missing) and upgrades the proxy.
+/// - If a third-party mod's proxy is there, backs it up to `*.orig.dll` so we chain-load it.
+/// - Cleans up any bogus `*.orig.dll` that is actually a SOR DLL (preventing recursion).
 fn drop_proxy(dir: &Path, trainer_src: &Path, name: &str) -> String {
     let proxy = dir.join(name);
     let stem = name.strip_suffix(".dll").unwrap_or(name);
     let orig = dir.join(format!("{stem}.orig.dll"));
-    if proxy.is_file() && !is_our_dll(&proxy) {
-        if orig.is_file() {
-            return format!(
-                "install: {name} and {stem}.orig.dll both exist (another mod) — skipped proxy, mods/{TRAINER_NAME} carries"
-            );
-        }
-        if let Err(e) = std::fs::rename(&proxy, &orig) {
-            return format!(
-                "install: could not back up existing {name} to {stem}.orig.dll ({e}) — left untouched"
-            );
-        }
-        log_line(&format!("install: backed up existing {name} to {stem}.orig.dll for chain-loading"));
+    if orig.is_file() && (is_our_dll(&orig) || is_other_sor_dll(&orig)) {
+        let _ = take_out(&orig);
+        log_line(&format!("install: removed bogus SOR backup {stem}.orig.dll"));
     }
-    let existed = proxy.is_file();
-    if existed {
-        let _ = take_out(&proxy);
+    if proxy.is_file() {
+        if is_other_sor_dll(&proxy) {
+            if is_sibling_aware_sor_proxy(&proxy) {
+                return format!("install: {name} is already a sibling-aware viseSOR proxy — kept (loads mods/{TRAINER_NAME})");
+            }
+            // Legacy viseSOR proxy without sibling loader: preserve in viseSOR/viseSOR.dll if missing, then upgrade proxy.
+            let other_dir = dir.join("viseSOR");
+            let _ = std::fs::create_dir_all(&other_dir);
+            let other_mod = other_dir.join("viseSOR.dll");
+            if !other_mod.is_file() {
+                let _ = std::fs::copy(&proxy, &other_mod);
+            }
+            let _ = take_out(&proxy);
+            log_line(&format!("install: upgraded legacy viseSOR {name} to sibling-aware SOR proxy"));
+        } else if !is_our_dll(&proxy) {
+            if orig.is_file() {
+                return format!(
+                    "install: {name} and {stem}.orig.dll both exist (another mod) — skipped proxy, mods/{TRAINER_NAME} carries"
+                );
+            }
+            if let Err(e) = std::fs::rename(&proxy, &orig) {
+                return format!(
+                    "install: could not back up existing {name} to {stem}.orig.dll ({e}) — left untouched"
+                );
+            }
+            log_line(&format!("install: backed up existing {name} to {stem}.orig.dll for chain-loading"));
+        } else {
+            let _ = take_out(&proxy);
+        }
     }
-    match std::fs::copy(trainer_src, &proxy) {
-        Ok(_) if existed => format!("install: {name} proxy updated"),
-        Ok(_) => format!("install: {name} proxy placed beside the exe"),
+    match copy_and_verify_dll(trainer_src, &proxy) {
+        Ok(()) => format!("install: {name} proxy placed beside the exe"),
         Err(e) => format!("install: {name} proxy could not be placed: {e}"),
     }
 }
@@ -1748,15 +1815,27 @@ fn install_outdated(dir: &Path) -> bool {
         .ok()
         .and_then(|exe| std::fs::read(exe.parent()?.join(TRAINER_NAME)).ok());
     let carried = fnv(beside.as_deref().unwrap_or(EMBEDDED_DLL));
-    let mods = dir.join(MODS_DIR).join(TRAINER_NAME);
+    let own_dll = dir.join("bodySOR").join(TRAINER_NAME);
+    let legacy_mods = dir.join(MODS_DIR).join(TRAINER_NAME);
+    let asi = dir.join("plugins").join("bodySOR.asi");
     let bin = dir.join("bin");
-    let outdated = [mods, dir.join("version.dll")]
+    let outdated = [&own_dll, &asi, &dir.join("winmm.dll"), &dir.join("version.dll")]
         .iter()
         .filter(|p| p.is_file() && is_our_dll(p))
         .any(|p| std::fs::read(p).is_ok_and(|bytes| fnv(&bytes) != carried));
-    let legacy_winmm = dir.join("winmm.dll").is_file() && is_our_dll(&dir.join("winmm.dll"));
+    let has_asi_loader = has_existing_asi_loader(dir);
+    let missing_active = if has_asi_loader {
+        !asi.is_file() || !is_our_dll(&asi)
+    } else {
+        !["winmm.dll", "version.dll"].iter().any(|n| {
+            let p = dir.join(n);
+            p.is_file() && is_sibling_aware_sor_proxy(&p)
+        })
+    };
+    let legacy_in_mods = legacy_mods.is_file() && is_our_dll(&legacy_mods);
     outdated
-        || legacy_winmm
+        || missing_active
+        || legacy_in_mods
         || ["winmm.dll", "version.dll"].iter().any(|n| bin.join(n).is_file() && is_our_dll(&bin.join(n)))
 }
 
@@ -1774,49 +1853,54 @@ fn install_in(dir: &Path) -> Result<String, String> {
         return Err(crate::lang::tr().no_runner_exe.to_string());
     }
     let trainer_src = stage_dll().map_err(|e| e.to_string())?;
-    let mods = dir.join(MODS_DIR);
-    std::fs::create_dir_all(&mods).map_err(|e| format!("cannot create the mods folder: {e}"))?;
-    // The mods copy follows the proxies' rule: a file of the same name
-    // that is not the trainer's is never overwritten — whatever sits
-    // there belongs to someone, and destroying it is not the install's
-    // right. Ours — any build of it — is an update.
-    let target = mods.join(TRAINER_NAME);
-    if target.is_file() && !is_our_dll(&target) {
-        return Err(format!(
-            "a {TRAINER_NAME} that is not the trainer's is already in the mods folder — nothing was overwritten; move it aside first"
-        ));
-    }
     sweep_aside(dir);
-    if target.is_file() {
-        let _ = take_out(&target);
-    }
-    if let Err(e) = std::fs::copy(&trainer_src, &target) {
-        return Err(format!("cannot copy {TRAINER_NAME}: {e}"));
-    }
-    // The second carrying path: the same dll is a `winmm.dll` and a
-    // `version.dll` proxy both (winmm is the runners' own import — the
-    // one that loads for certain), so copies beside the exe are loaded
-    // by Windows itself at the process's birth — the runner needs no
-    // mods support at all for them. All are dropped: whichever loads
-    // first runs the trainer, the others bow out (the per-process mutex
-    // in DllMain). A foreign file of either name — another mod's — is
-    // never overwritten: the remaining paths carry, the log says so.
-    // The proxies are redundant carrying paths by design: a skipped or
-    // failed one is never fatal — the mods copy is the spine — and the
-    // uninstall re-derives exactly what is ours in the folder, so no
-    // partial state needs undoing here.
-    // bodySOR uses version.dll as its dedicated proxy (winmm.dll stays free for viseSOR/other mods).
-    let legacy_winmm = dir.join("winmm.dll");
-    if legacy_winmm.is_file() && is_our_dll(&legacy_winmm) {
-        if take_out(&legacy_winmm).is_ok() {
-            log_line("install: removed legacy bodySOR winmm.dll so viseSOR/other mods can use it");
-            let winmm_orig = dir.join("winmm.orig.dll");
-            if winmm_orig.is_file() && !legacy_winmm.exists() {
-                let _ = std::fs::rename(&winmm_orig, &legacy_winmm);
-            }
+    // 1. Always install our real trainer DLL in our own dedicated folder: <game>\bodySOR\bodySOR.dll
+    //    (never into the user's mods\ folder, which belongs to VISE/ViceHook).
+    let mods = dir.join("bodySOR");
+    std::fs::create_dir_all(&mods).map_err(|e| format!("cannot create the bodySOR folder: {e}"))?;
+    let own_target = mods.join(TRAINER_NAME);
+    copy_and_verify_dll(&trainer_src, &own_target)?;
+    log_line(&format!(
+        "install: verified {} ({} bytes)",
+        own_target.display(),
+        std::fs::metadata(&own_target).map(|m| m.len()).unwrap_or(0)
+    ));
+
+    // 2. Migrate & remove our old mods\bodySOR.dll ONLY if it carries our marker (never touch other mods).
+    let legacy_mods = dir.join(MODS_DIR).join(TRAINER_NAME);
+    if legacy_mods.is_file() && is_our_dll(&legacy_mods) {
+        if take_out(&legacy_mods).is_ok() {
+            log_line("install: removed legacy bodySOR copy from mods/ (now lives in bodySOR/)");
         }
     }
-    log_line(&drop_proxy(dir, &trainer_src, "version.dll"));
+
+    // 3. Load path: prefer the existing ASI/VISE loader (plugins/bodySOR.asi) when present so we never
+    //    touch winmm.dll/version.dll. Fall back to proxy DLLs only when no ASI loader exists.
+    if has_existing_asi_loader(dir) {
+        let asi = dir.join("plugins").join("bodySOR.asi");
+        copy_and_verify_dll(&trainer_src, &asi)?;
+        log_line(&format!("install: existing ASI/VISE loader detected — installed verified {}", asi.display()));
+        for name in ["winmm.dll", "version.dll"] {
+            let proxy = dir.join(name);
+            let stem = name.strip_suffix(".dll").unwrap_or(name);
+            let orig = dir.join(format!("{stem}.orig.dll"));
+            if orig.is_file() && (is_our_dll(&orig) || is_other_sor_dll(&orig)) {
+                let _ = take_out(&orig);
+            }
+            if proxy.is_file() && is_our_dll(&proxy) {
+                if take_out(&proxy).is_ok() {
+                    log_line(&format!("install: removed old bodySOR {name} proxy (using plugins/bodySOR.asi instead)"));
+                    if orig.is_file() && !proxy.exists() {
+                        let _ = std::fs::rename(&orig, &proxy);
+                    }
+                }
+            }
+        }
+    } else {
+        for name in ["winmm.dll", "version.dll"] {
+            log_line(&drop_proxy(dir, &trainer_src, name));
+        }
+    }
     leave_vise_alone(dir);
     restore_switched_off(dir);
     // Restore any vise-menu.asi previously moved aside by older versions; never disable other mods.
@@ -1966,26 +2050,33 @@ fn uninstall() -> Result<String, String> {
     let mut gone = false;
     let mut stuck = false;
     for dir in &dirs {
-        let trainer_path = dir.join(MODS_DIR).join(TRAINER_NAME);
-        // The mods copy only leaves when it is provably the trainer's —
-        // a foreign file under the same name is nobody's to delete.
-        if trainer_path.is_file() {
-            if is_our_dll(&trainer_path) {
-                match take_out(&trainer_path) {
-                    Ok(()) => gone = true,
-                    Err(e) => log_line(&format!(
-                        "uninstall: {}: cannot remove {TRAINER_NAME}: {e}",
-                        dir.display()
-                    )),
+        for trainer_path in [
+            dir.join("bodySOR").join(TRAINER_NAME),
+            dir.join("plugins").join("bodySOR.asi"),
+            dir.join(MODS_DIR).join(TRAINER_NAME),
+        ] {
+            if trainer_path.is_file() {
+                if is_our_dll(&trainer_path) {
+                    match take_out(&trainer_path) {
+                        Ok(()) => {
+                            log_line(&format!("uninstall: removed {}", trainer_path.display()));
+                            gone = true;
+                        }
+                        Err(e) => log_line(&format!(
+                            "uninstall: cannot remove {}: {e}",
+                            trainer_path.display()
+                        )),
+                    }
+                    stuck |= trainer_path.is_file();
+                } else {
+                    log_line(&format!(
+                        "uninstall: {} is not the trainer's — left in place",
+                        trainer_path.display()
+                    ));
                 }
-                stuck |= trainer_path.is_file();
-            } else {
-                log_line(&format!(
-                    "uninstall: {}: {TRAINER_NAME} is not the trainer's — left in place",
-                    dir.display()
-                ));
             }
         }
+        let _ = std::fs::remove_dir(dir.join("bodySOR"));
         let (removed, left) = leave_vise_alone(dir);
         gone |= removed;
         stuck |= left;
@@ -2009,12 +2100,20 @@ fn uninstall() -> Result<String, String> {
                 Ok(()) => {
                     log_line(&format!("uninstall: {}: {name} proxy removed", dir.display()));
                     gone = true;
-                    let stem = name.strip_suffix(".dll").unwrap_or(name);
-                    let orig = dir.join(format!("{stem}.orig.dll"));
-                    if orig.is_file() && !proxy.exists() {
-                        match std::fs::rename(&orig, &proxy) {
-                            Ok(()) => log_line(&format!("uninstall: {}: restored {stem}.orig.dll -> {name}", dir.display())),
-                            Err(e) => log_line(&format!("uninstall: {}: could not restore {stem}.orig.dll: {e}", dir.display())),
+                    let other_mod = dir.join("viseSOR").join("viseSOR.dll");
+                    if other_mod.is_file() && !has_existing_asi_loader(dir) {
+                        match std::fs::copy(&other_mod, &proxy) {
+                            Ok(_) => log_line(&format!("uninstall: {}: promoted viseSOR/viseSOR.dll -> {name} so viseSOR keeps working", dir.display())),
+                            Err(e) => log_line(&format!("uninstall: {}: could not promote viseSOR/viseSOR.dll -> {name}: {e}", dir.display())),
+                        }
+                    } else {
+                        let stem = name.strip_suffix(".dll").unwrap_or(name);
+                        let orig = dir.join(format!("{stem}.orig.dll"));
+                        if orig.is_file() && !proxy.exists() {
+                            match std::fs::rename(&orig, &proxy) {
+                                Ok(()) => log_line(&format!("uninstall: {}: restored {stem}.orig.dll -> {name}", dir.display())),
+                                Err(e) => log_line(&format!("uninstall: {}: could not restore {stem}.orig.dll: {e}", dir.display())),
+                            }
                         }
                     }
                 }

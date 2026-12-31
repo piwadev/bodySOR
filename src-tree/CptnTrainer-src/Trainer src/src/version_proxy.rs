@@ -86,6 +86,10 @@ fn sibling_orig_path() -> Option<Vec<u16>> {
     let dir = std::path::Path::new(&s).parent()?;
     let orig = dir.join("version.orig.dll");
     if orig.is_file() {
+        if crate::is_any_sor_binary(&orig) {
+            crate::runtime_log("version_proxy: skipping version.orig.dll because it is a SOR binary (preventing recursion)");
+            return None;
+        }
         Some(orig.as_os_str().to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect())
     } else {
         None
@@ -99,10 +103,12 @@ fn real_module() -> usize {
     if cached != 0 {
         return cached;
     }
-    // Chain-load an existing mod's version.dll backed up as version.orig.dll first.
+    // Chain-load an existing third-party mod's version.dll backed up as version.orig.dll first.
     let mut module = std::ptr::null_mut();
     if let Some(orig) = sibling_orig_path() {
-        module = unsafe { LoadLibraryW(orig.as_ptr()) };
+        use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
+        module = unsafe { LoadLibraryExW(orig.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+        crate::runtime_log(&format!("version_proxy: chain-load version.orig.dll -> handle={module:?}"));
     }
     if module.is_null() {
         let mut dir = [0u16; 260];

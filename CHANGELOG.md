@@ -1,5 +1,14 @@
 # bodySOR Changelog
 
+## v0.11 - 2026-12-31
+
+### Fixed
+- Fixed the v0.10 bug where bodySOR would not open in-game (F3 did nothing) because the DLL entry point was accidentally stripped during compilation, leaving a tiny 185 KB file instead of the full trainer.
+- Stopped placing bodySOR files inside the user's mods\ folder (which belongs to VISE/ViceHook). bodySOR now stores its own DLL in bodySOR\bodySOR.dll and automatically removes any old bodySOR copy left in mods\.
+- When an existing ASI/VISE loader (xinput1_4.dll, ViceHook.dll, vise_core.dll, or dinput8.dll with plugins\) is detected, bodySOR now installs directly as plugins\bodySOR.asi and cleans up old bodySOR winmm.dll/version.dll proxies instead of using proxy DLLs.
+- When no ASI loader is present, the proxy fallback loads both bodySOR and viseSOR together and guards against recursing into backup proxy files.
+- Added size and hash verification on every installed DLL/ASI and an always-on early startup log at %LOCALAPPDATA%\bodySOR\runtime.log.
+
 ## v0.10 - 2026-12-31
 
 ### Fixed
