@@ -470,7 +470,7 @@ pub fn run() {
         // A failure halfway owes the process what was already taken:
         // the earlier surfaces, the class, the timer resolution — the
         // game outlives the trainer and keeps whatever is leaked here.
-        let mut menu = Surface::new("viseSOR menu", true, false);
+        let mut menu = Surface::new("bodySOR menu", true, true);
         let mut mods = Surface::new("viseSOR overlay", false, true);
         let mut pointer = Surface::new("viseSOR pointer", true, false);
         if menu.is_none() || mods.is_none() || pointer.is_none() {

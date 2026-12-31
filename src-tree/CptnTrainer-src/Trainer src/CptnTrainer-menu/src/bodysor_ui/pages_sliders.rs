@@ -130,9 +130,10 @@ impl BodySorStudio {
         // Subtab row: Body Morphs (36) | Height & Fit | Presets  + Save / Cancel
         let mut bx = x;
         for (st, lbl, bw) in [
-            (SliderSubTab::Body, "Body morphs", sc(112.0, s)),
-            (SliderSubTab::HeightAndFit, "Height & Fit", sc(106.0, s)),
-            (SliderSubTab::Presets, "Presets", sc(82.0, s)),
+            (SliderSubTab::Body, "Body morphs", sc(104.0, s)),
+            (SliderSubTab::HeightAndFit, "Height & Fit", sc(96.0, s)),
+            (SliderSubTab::Stats, "Stats", sc(58.0, s)),
+            (SliderSubTab::Presets, "Presets", sc(72.0, s)),
         ] {
             let act = self.slider_subtab == st;
             let used = draw_underline_tab(
@@ -258,6 +259,72 @@ impl BodySorStudio {
                 self.end_list_rows();
                 self.end_scroll_list(cv, &sv);
                 draw_scrollbar(cv, x, sv.top, w, rem_h, FIT_CONTROLS.len(), &sv, s);
+            }
+            SliderSubTab::Stats => {
+                let is_lucia = matches!(self.state.active_character, bodysor_core::state::CharacterId::Lucia);
+                let status_txt = if !self.game_connected {
+                    "Connect in-game to read & apply live GTA VI 1.0.2.1 stats"
+                } else if self.stats_natives_ok || self.attr_natives_ok {
+                    "Live GTA VI 1.0.2.1 Fitness & Character Attribute stats"
+                } else {
+                    "Waiting for GTA VI 1.0.2.1 stat natives (Jason / Lucia only)"
+                };
+                cv.text(&fonts.small, x, cy + sc(14.0, s), status_txt, TEXT_SEC);
+                cy += sc(26.0, s);
+
+                let row_h = sc(38.0, s);
+                let stat_specs: [(&str, f32, f32, &str); 7] = [
+                    ("Strength", 1.0, if is_lucia { 5.0 } else { 4.0 }, " lvl"),
+                    ("Cardio / Stamina", 1.0, 4.0, " lvl"),
+                    ("Focus", 1.0, 4.0, " lvl"),
+                    ("Max Health", 0.0, 100.0, ""),
+                    ("Max Stamina", 0.0, 100.0, ""),
+                    ("Muscle Rank", 0.0, 100.0, ""),
+                    ("Weight Rank", 0.0, 100.0, ""),
+                ];
+                for (idx, (lbl, min_v, max_v, unit)) in stat_specs.iter().enumerate() {
+                    if cy + row_h > y + h - sc(74.0, s) {
+                        break;
+                    }
+                    let val = self.player_stats[idx] as f32;
+                    self.draw_slider_row(
+                        cv,
+                        x,
+                        cy,
+                        w,
+                        row_h,
+                        lbl,
+                        val,
+                        *min_v,
+                        *max_v,
+                        unit,
+                        DragTarget::Stat(idx),
+                        fonts,
+                    );
+                    cy += row_h + sc(4.0, s);
+                }
+
+                // Plainly mark GTA V-style stats that GTA VI 1.0.2.1 does not expose.
+                let box_y = cy + sc(6.0, s);
+                let box_h = sc(58.0, s);
+                if box_y + box_h <= y + h {
+                    fill_round(cv, x, box_y, w, box_h, sc(10.0, s) as f32, BG_CARD);
+                    stroke_round(cv, x, box_y, w, box_h, sc(10.0, s) as f32, 1.0, BORDER);
+                    cv.text(
+                        &fonts.small,
+                        x + sc(12.0, s),
+                        box_y + sc(20.0, s),
+                        "Not exposed in GTA VI 1.0.2.1 (unsupported on this build):",
+                        AMBER,
+                    );
+                    cv.text(
+                        &fonts.small,
+                        x + sc(12.0, s),
+                        box_y + sc(42.0, s),
+                        "Driving, Flying, Shooting, Stealth, Lung Capacity",
+                        TEXT_MUTED,
+                    );
+                }
             }
             SliderSubTab::Presets => {
                 let list_h = (y + h - cy).max(sc(80.0, s));

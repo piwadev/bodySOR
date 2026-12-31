@@ -104,6 +104,21 @@ const CLOTHING_POOL_COUNTS_SIG: &[u8] = &[
 
 /// The currency hash of the bank bucket (VISE's PATHSET_PLAYER_CURRENCY_BANK).
 pub const BANK_BUCKET: u32 = 0x545A_A73A;
+/// The currency hash of the pocket-cash wallet bucket (VISE's PATHSET_PLAYER_CURRENCY).
+const WALLET_BUCKET: u32 = 0x96F2_DE61;
+const STASH_GETTER_RVA: usize = 0x00B7_C990;
+const TOTAL_GETTER_RVA: usize = 0x00B7_CA30;
+const HUD_RVA: usize = 0x00B7_CA60;
+const FOR_EACH_RVA: usize = 0x02EB_7360;
+const COPY16_RVA: usize = 0x008D_04C0;
+const NOOP_RVA: usize = 0x0000_4380;
+const ITEM_QTY_OFF: usize = 0x18;
+const ITEM_DEF_OFF: usize = 0x38;
+const DEF_HASH_OFF: usize = 0x08;
+const FOR_EACH_SIG: &[u8] = &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xF8, 0x00, 0x00, 0x00];
+const COPY16_SIG: &[u8] = &[0x48, 0x85, 0xC9, 0x74, 0x08, 0xC5, 0xF8, 0x10, 0x02, 0xC5, 0xF8, 0x11];
+const NOOP_SIG: &[u8] = &[0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC];
+const HUD_SIG: &[u8] = &[0x48, 0x83, 0xEC, 0x48, 0x48, 0x8D, 0x44, 0x24, 0x40, 0x4C, 0x8D, 0x5C];
 
 /// joaat("currency_cash"): the item type the slot search is asked for.
 const MONEY_ITEM: u32 = 0x7C40_7083;
@@ -310,6 +325,129 @@ impl Wallet {
         unsafe { super::vehguard::guarded4(self.base + BANK_GETTER_RVA, 0, 0, 0, 0) as i64 }
     }
 
+    /// Deducts `amount` from the player's real pocket-cash stack (Kerosene's
+    /// verified wallet.cpp path: walk wallet bucket -> verify `currency_cash`
+    /// stack -> lower quantity keeping at least $1 -> post HUD update).
+    /// Returns the live cash balance after deduction.
+    ///
+    /// # Safety
+    /// On a title script thread.
+    pub unsafe fn spend_cash(&self, amount: i64) -> Result<i64, String> {
+        if amount <= 0 {
+            return Ok(unsafe { self.cash_balance() });
+        }
+        let sig_ok = |rva: usize, expected: &[u8]| {
+            mem::read_vec(self.base + rva, expected.len()).is_some_and(|b| b == expected)
+        };
+        if !sig_ok(FOR_EACH_RVA, FOR_EACH_SIG)
+            || !sig_ok(COPY16_RVA, COPY16_SIG)
+            || !sig_ok(NOOP_RVA, NOOP_SIG)
+        {
+            return Err("wallet spend routines were not found in this executable".into());
+        }
+        let entity = unsafe { self.player_entity() }?;
+        let Some(id) = mem::read_u32(entity + 0x0C) else {
+            return Err("inventory id unreadable".into());
+        };
+        let Some(storage) = mem::read_u64(entity + 0x10) else {
+            return Err("inventory storage unreadable".into());
+        };
+        if unsafe { super::vehguard::guarded4(self.base + READY_RVA, u64::from(id), storage, 0, 0) & 0xFF } == 0 {
+            return Err("inventory not ready".into());
+        }
+        let def = unsafe {
+            super::vehguard::guarded4(self.base + CURRENCY_DEF_RVA, u64::from(WALLET_BUCKET), 0, 0, 0)
+        } as usize;
+        if !mem::plausible_ptr(def) {
+            return Err("wallet currency definition unavailable".into());
+        }
+
+        #[repr(C)]
+        struct Scan {
+            items: [usize; 8],
+            count: u32,
+        }
+        #[repr(C, align(16))]
+        struct Callback {
+            payload: [u64; 2],
+            invoke: usize,
+            copy: usize,
+            destroy: usize,
+        }
+        unsafe extern "win64" fn collect_item(ctx: *mut u8, item: usize) -> u8 {
+            if ctx.is_null() || item == 0 {
+                return 1;
+            }
+            let scan_ptr = unsafe { *(ctx as *const *mut Scan) };
+            if !scan_ptr.is_null() {
+                let scan = unsafe { &mut *scan_ptr };
+                if (scan.count as usize) < scan.items.len() {
+                    scan.items[scan.count as usize] = item;
+                    scan.count += 1;
+                }
+            }
+            1
+        }
+
+        let mut scan = Scan {
+            items: [0; 8],
+            count: 0,
+        };
+        let mut cb = Callback {
+            payload: [&mut scan as *mut Scan as u64, 0],
+            invoke: collect_item as *const () as usize,
+            copy: self.base + COPY16_RVA,
+            destroy: self.base + NOOP_RVA,
+        };
+        unsafe {
+            super::vehguard::guarded4(
+                self.base + FOR_EACH_RVA,
+                entity as u64,
+                def as u64,
+                &mut cb as *mut Callback as u64,
+                0,
+            );
+        }
+        if scan.count == 0 {
+            return Err("no cash item in wallet".into());
+        }
+        let item = scan.items[0];
+        let item_def = mem::read_u64(item + ITEM_DEF_OFF).unwrap_or(0) as usize;
+        if !mem::plausible_ptr(item_def) {
+            return Err("cash item definition invalid".into());
+        }
+        let item_type = mem::read_u32(item_def + DEF_HASH_OFF).unwrap_or(0);
+        if item_type != MONEY_ITEM {
+            return Err(format!("unexpected wallet item type 0x{item_type:08X}"));
+        }
+        let qty = mem::read_u64(item + ITEM_QTY_OFF).unwrap_or(0) as i64;
+        let now_cash = unsafe { self.cash_balance() };
+        if now_cash < amount {
+            return Err(format!("insufficient game cash: have ${now_cash}, need ${amount}"));
+        }
+        // Keep at least $1 in the stack so the game never deletes the cash item.
+        let new_qty = (qty - amount).max(1);
+        unsafe {
+            std::ptr::write_volatile((item + ITEM_QTY_OFF) as *mut i64, new_qty);
+        }
+        let after_cash = unsafe { self.cash_balance() };
+        if sig_ok(HUD_RVA, HUD_SIG) {
+            let bank = unsafe { self.bank_balance() };
+            let stash = unsafe { super::vehguard::guarded4(self.base + STASH_GETTER_RVA, 0, 0, 0, 0) as i64 };
+            let total = unsafe { super::vehguard::guarded4(self.base + TOTAL_GETTER_RVA, 0, 0, 0, 0) as i64 };
+            unsafe {
+                super::vehguard::guarded4(
+                    self.base + HUD_RVA,
+                    total as u64,
+                    after_cash as u64,
+                    stash as u64,
+                    bank as u64,
+                );
+            }
+        }
+        Ok(after_cash)
+    }
+
     /// The cash on hand as the title itself counts it.
     ///
     /// # Safety
@@ -427,7 +565,7 @@ impl Wallet {
         // SAFETY: forwarded from this function's contract; a verified
         // title routine asked about the inventory's own identity,
         // behind the vehguard.
-        if unsafe { super::vehguard::guarded4(self.base + READY_RVA, u64::from(id), storage, 0, 0) } == 0 {
+        if unsafe { super::vehguard::guarded4(self.base + READY_RVA, u64::from(id), storage, 0, 0) & 0xFF } == 0 {
             return Ok(Deposit::NotReady);
         }
         // SAFETY: as above, behind the vehguard; the bank's bucket
@@ -609,7 +747,7 @@ impl Wallet {
             out.not_ready = true;
             return out;
         }
-        if unsafe { super::vehguard::guarded4(self.base + READY_RVA, u64::from(id), storage, 0, 0) } == 0 {
+        if unsafe { super::vehguard::guarded4(self.base + READY_RVA, u64::from(id), storage, 0, 0) & 0xFF } == 0 {
             out.not_ready = true;
             return out;
         }

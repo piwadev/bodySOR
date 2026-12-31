@@ -350,7 +350,7 @@ impl MetaPed {
     /// On the title's thread.
     pub unsafe fn resident(&self, piece: &Worn) -> bool {
         let key = Self::key_bytes(piece);
-        unsafe { super::vehguard::guarded4(self.base + RESIDENT_RVA, key.0.as_ptr() as u64, 0, 0, 0) != 0 }
+        unsafe { (super::vehguard::guarded4(self.base + RESIDENT_RVA, key.0.as_ptr() as u64, 0, 0, 0) & 0xFF) != 0 }
     }
 
     /// Asks the game to load this exact piece. True when it took the request.

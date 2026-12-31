@@ -183,6 +183,15 @@ pub struct BodySorStudio {
     pub last_game_character: Option<CharacterId>,
     pub pending_char_switch: Option<(CharacterId, u8)>,
     pub auto_loaded_once: bool,
+    pub auto_load_retry_at: Option<Instant>,
+    pub game_cash: Option<i64>,
+    pub player_stats: [i32; 7],
+    pub stats_natives_ok: bool,
+    pub attr_natives_ok: bool,
+    pub stats_synced_from_game: bool,
+    pub self_test_summary: String,
+    pub paint_ms_avg: f32,
+    pub paint_ms_max: f32,
     // Input tracking
     pub last_mouse: (i32, i32),
     pub mouse_was_down: bool,
@@ -339,6 +348,15 @@ impl BodySorStudio {
             last_game_character: None,
             pending_char_switch: None,
             auto_loaded_once: false,
+            auto_load_retry_at: None,
+            game_cash: None,
+            player_stats: [1, 1, 1, 50, 50, 50, 50],
+            stats_natives_ok: false,
+            attr_natives_ok: false,
+            stats_synced_from_game: false,
+            self_test_summary: String::new(),
+            paint_ms_avg: 0.0,
+            paint_ms_max: 0.0,
             last_mouse: (0, 0),
             mouse_was_down: false,
             rmb_was_down: false,
@@ -687,6 +705,43 @@ impl BodySorStudio {
                 self.wardrobe_pool_most = snap.wardrobe_pool_most;
                 self.wardrobe_pending_count = snap.wardrobe_pending_count;
                 self.wardrobe_last_status = snap.wardrobe_last_status.clone();
+                self.self_test_summary = snap.self_test_summary.clone();
+                if let Some(cash) = snap.game_cash {
+                    self.game_cash = Some(cash);
+                    let live_u64 = cash.max(0) as u64;
+                    if self.state.wallet_balance != live_u64 {
+                        self.state.wallet_balance = live_u64;
+                        self.version = self.version.wrapping_add(1);
+                    }
+                }
+                self.stats_natives_ok = snap.player_stats.stat_natives_ok;
+                self.attr_natives_ok = snap.player_stats.attr_natives_ok;
+                if !self.sliders_dirty && (snap.player_stats.stat_natives_ok || snap.player_stats.attr_natives_ok) {
+                    let ps = snap.player_stats;
+                    let live = [
+                        ps.strength.max(1),
+                        ps.cardio.max(1),
+                        ps.focus.max(1),
+                        if ps.max_health >= 0 { ps.max_health } else { self.player_stats[3] },
+                        if ps.max_stamina >= 0 { ps.max_stamina } else { self.player_stats[4] },
+                        if ps.muscle >= 0 { ps.muscle } else { self.player_stats[5] },
+                        if ps.weight >= 0 { ps.weight } else { self.player_stats[6] },
+                    ];
+                    if live != self.player_stats || !self.stats_synced_from_game {
+                        self.player_stats = live;
+                        self.stats_synced_from_game = true;
+                        self.version = self.version.wrapping_add(1);
+                    }
+                }
+                if let Some(retry_at) = self.auto_load_retry_at
+                    && Instant::now() >= retry_at
+                    && snap.game_connected
+                    && snap.metaped_ready
+                    && snap.character_known
+                {
+                    self.auto_load_retry_at = None;
+                    self.auto_load_active_character();
+                }
                 if snap.game_connected && !self.wardrobe_initial_queued {
                     self.wardrobe_initial_queued = true;
                     self.queue_unsynced_wardrobe_items();
@@ -1459,6 +1514,7 @@ impl BodySorStudio {
     }
 
     pub fn paint(&mut self, width: u32, height: u32, fonts: &StudioFonts) -> Layers {
+        let paint_t0 = Instant::now();
         let preview_after_scroll = self.focus_state.pending_row.is_some();
         self.begin_focus_paint();
         self.hits.clear();
@@ -1797,6 +1853,16 @@ impl BodySorStudio {
         self.end_focus_paint(&mut cv);
         if preview_after_scroll && self.modal == ModalKind::None {
             self.resolve_pending_list_preview();
+        }
+
+        let paint_ms = paint_t0.elapsed().as_secs_f32() * 1000.0;
+        self.paint_ms_avg = if self.paint_ms_avg <= 0.0 {
+            paint_ms
+        } else {
+            self.paint_ms_avg * 0.85 + paint_ms * 0.15
+        };
+        if paint_ms > self.paint_ms_max {
+            self.paint_ms_max = paint_ms;
         }
 
         let px = std::sync::Arc::new(cv.px);

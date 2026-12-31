@@ -1,5 +1,19 @@
 # bodySOR Changelog
 
+## v0.12 - 2026-12-31
+
+### Fixed
+- Fixed clothing wearing, buying, and previewing failing on every item with "Game rejected item". The asset-resident check was reading all 64 bits of the return register instead of the low byte, so items were never streamed in before equipping.
+- Matched the game's clothing loader by holding a stream reference right before equipping, retrying brief busy frames, and logging exact failure details in the debug report.
+- Fixed the inventory readiness check in the wallet module to read the low byte of the return register.
+- Improved saving and restoring outfits, owned items, body sliders, and stats across game restarts, with an automatic retry if the character is still loading in.
+- Made the menu noticeably smoother at 2560x1440 by cropping the overlay window upload to the studio panel instead of redrawing and uploading the full screen every time.
+
+### Added
+- Added a Stats section under Body with live sliders for the real stats GTA VI 1.0.2.1 exposes: Strength, Cardio / Stamina, Focus, Max Health, Max Stamina, Muscle Rank, and Weight Rank. Stats not exposed by this game build (Driving, Flying, Shooting, Stealth, Lung Capacity) are clearly marked as unsupported.
+- Connected store purchases to your real in-game pocket cash (shown live in the header and deducted on purchase, with the in-game HUD updated). Free mode remains available as an option.
+- Added frame-paint timing (average and max ms) and a per-feature live self-test summary to the debug report.
+
 ## v0.11 - 2026-12-31
 
 ### Fixed

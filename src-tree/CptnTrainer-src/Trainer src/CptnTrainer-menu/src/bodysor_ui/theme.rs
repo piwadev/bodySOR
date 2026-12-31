@@ -40,6 +40,7 @@ pub const MODAL_SCRIM: Colour = [6, 6, 8, 176];
 pub enum SliderSubTab {
     Body,
     HeightAndFit,
+    Stats,
     Presets,
 }
 
@@ -86,6 +87,7 @@ pub enum DragTarget {
     Height,
     Fit(usize),
     Face(usize),
+    Stat(usize),
 }
 
 #[derive(Clone, Debug, PartialEq)]

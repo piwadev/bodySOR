@@ -163,6 +163,13 @@ pub fn serialize_state(state: &BodySorState) -> String {
         pt.insert("body_base".into(), map_f32(&p.body_base));
         pt.insert("face_sliders".into(), map_f32(&p.face_sliders));
         pt.insert("fit_sliders".into(), map_f32(&p.fit_sliders));
+        if !p.player_stats.is_empty() {
+            let mut st_tbl = toml::map::Map::new();
+            for (k, v) in &p.player_stats {
+                st_tbl.insert(k.clone(), Value::Integer(i64::from(*v)));
+            }
+            pt.insert("player_stats".into(), Value::Table(st_tbl));
+        }
 
         let outfits: Vec<Value> = p
             .custom_outfits
@@ -356,6 +363,13 @@ pub fn deserialize_state(raw: &str, catalog: &mut Catalog) -> Result<BodySorStat
                 prof.body_base = read_f32_map(pt.get("body_base").and_then(Value::as_table));
                 prof.face_sliders = read_f32_map(pt.get("face_sliders").and_then(Value::as_table));
                 prof.fit_sliders = read_f32_map(pt.get("fit_sliders").and_then(Value::as_table));
+                if let Some(st_tbl) = pt.get("player_stats").and_then(Value::as_table) {
+                    for (sk, sv) in st_tbl {
+                        if let Some(iv) = sv.as_integer() {
+                            prof.player_stats.insert(sk.clone(), iv as i32);
+                        }
+                    }
+                }
 
                 if let Some(arr) = pt.get("custom_outfits").and_then(Value::as_array) {
                     for ov in arr {

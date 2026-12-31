@@ -81,6 +81,7 @@ pub struct CharacterProfile {
     pub height_pct: f32,
     pub face_sliders: BTreeMap<String, f32>,
     pub fit_sliders: BTreeMap<String, f32>,
+    pub player_stats: BTreeMap<String, i32>,
     pub custom_outfits: Vec<CustomOutfit>,
     pub saved_appearances: Vec<SavedAppearance>,
 }
@@ -95,6 +96,7 @@ impl Default for CharacterProfile {
             height_pct: 100.0,
             face_sliders: BTreeMap::new(),
             fit_sliders: BTreeMap::new(),
+            player_stats: BTreeMap::new(),
             custom_outfits: Vec::new(),
             saved_appearances: Vec::new(),
         }

@@ -93,6 +93,138 @@ pub fn args_wear_native(ped_ref: [u64; 2], key: &Worn) -> [u64; 5] {
 
 /// Builds the 3-cell argument list for `TAKE_OFF_NATIVE (0xD91AA37E72B91618)`:
 /// `(ped[0], ped[1], item_hash)`.
+// Verified GTA VI 1.0.2.1 STATS & ATTRIBUTE natives (corroborated in natives.json & Kerosene training_data.cpp)
+const STAT_ID_IS_VALID: u64 = 0xE368_BC00_3B70_1E68;
+const STAT_ID_GET_INT: u64 = 0x37FD_10C1_8980_43D5;
+const STAT_ID_SET_INT: u64 = 0x6A19_A111_5B22_0A20;
+const CHAR_ID_NATIVE: u64 = 0x0CDE_8ACB_5D22_736D;
+const CHAR_ATTR_GET: u64 = 0x5BEA_2E0B_9957_1F5A;
+const CHAR_ATTR_SET: u64 = 0xC944_1974_E6FA_0BD7;
+const GET_ATTRIBUTE_RANK: u64 = 0xD6FB_F21F_5B37_1DC1;
+const SET_ATTRIBUTE_BASE_RANK: u64 = 0xA2B8_2B1A_A25E_D1FD;
+
+const CHAR_HASHES: [u32; 2] = [0x072B_3FF4, 0xD058_819F]; // Jason, Lucia
+const CHAR_SCOPES: [u32; 2] = [0x2535_0E5C, 0xB363_4B85]; // Jason, Lucia
+const ATTR_WEIGHT: i32 = 14;
+const ATTR_MUSCLE: i32 = 29;
+const ATTR_MAX_HEALTH: i32 = 30;
+const ATTR_MAX_STAMINA: i32 = 31;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayerStatKind {
+    Strength,
+    Cardio,
+    Focus,
+    MaxHealth,
+    MaxStamina,
+    Muscle,
+    Weight,
+}
+
+impl PlayerStatKind {
+    pub const ALL: [PlayerStatKind; 7] = [
+        Self::Strength,
+        Self::Cardio,
+        Self::Focus,
+        Self::MaxHealth,
+        Self::MaxStamina,
+        Self::Muscle,
+        Self::Weight,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Strength => "strength",
+            Self::Cardio => "cardio",
+            Self::Focus => "focus",
+            Self::MaxHealth => "max_health",
+            Self::MaxStamina => "max_stamina",
+            Self::Muscle => "muscle",
+            Self::Weight => "weight",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Strength => "Strength",
+            Self::Cardio => "Cardio / Stamina",
+            Self::Focus => "Focus",
+            Self::MaxHealth => "Max Health",
+            Self::MaxStamina => "Max Stamina",
+            Self::Muscle => "Muscle Rank",
+            Self::Weight => "Weight Rank",
+        }
+    }
+
+    pub fn range(self, is_lucia: bool) -> (i32, i32) {
+        match self {
+            Self::Strength => (1, if is_lucia { 5 } else { 4 }),
+            Self::Cardio | Self::Focus => (1, 4),
+            Self::MaxHealth | Self::MaxStamina | Self::Muscle | Self::Weight => (0, 100),
+        }
+    }
+
+    pub fn unit(self) -> &'static str {
+        match self {
+            Self::Strength | Self::Cardio | Self::Focus => " lvl",
+            Self::MaxHealth | Self::MaxStamina | Self::Muscle | Self::Weight => "",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlayerStatsSnapshot {
+    pub stat_natives_ok: bool,
+    pub attr_natives_ok: bool,
+    /// Display levels (1..=4 for Jason, 1..=5 for Lucia's Strength). 0 = unread.
+    pub strength: i32,
+    pub cardio: i32,
+    pub focus: i32,
+    /// Character attribute ranks (0..=100). -1 = unread.
+    pub max_health: i32,
+    pub max_stamina: i32,
+    pub muscle: i32,
+    pub weight: i32,
+}
+
+impl PlayerStatsSnapshot {
+    pub const EMPTY: Self = Self {
+        stat_natives_ok: false,
+        attr_natives_ok: false,
+        strength: 1,
+        cardio: 1,
+        focus: 1,
+        max_health: -1,
+        max_stamina: -1,
+        muscle: -1,
+        weight: -1,
+    };
+
+    pub fn get(self, kind: PlayerStatKind) -> i32 {
+        match kind {
+            PlayerStatKind::Strength => self.strength.max(1),
+            PlayerStatKind::Cardio => self.cardio.max(1),
+            PlayerStatKind::Focus => self.focus.max(1),
+            PlayerStatKind::MaxHealth => self.max_health.max(0),
+            PlayerStatKind::MaxStamina => self.max_stamina.max(0),
+            PlayerStatKind::Muscle => self.muscle.max(0),
+            PlayerStatKind::Weight => self.weight.max(0),
+        }
+    }
+
+    pub fn set(&mut self, kind: PlayerStatKind, val: i32) {
+        match kind {
+            PlayerStatKind::Strength => self.strength = val,
+            PlayerStatKind::Cardio => self.cardio = val,
+            PlayerStatKind::Focus => self.focus = val,
+            PlayerStatKind::MaxHealth => self.max_health = val,
+            PlayerStatKind::MaxStamina => self.max_stamina = val,
+            PlayerStatKind::Muscle => self.muscle = val,
+            PlayerStatKind::Weight => self.weight = val,
+        }
+    }
+}
+
 #[inline]
 pub fn args_take_off_native(ped_ref: [u64; 2], item_hash: u32) -> [u64; 3] {
     [ped_ref[0], ped_ref[1], u64::from(item_hash)]
@@ -180,6 +312,12 @@ pub enum BridgeCmd {
     },
     /// Refresh worn items & active character from the live game ped.
     SyncFromGame,
+    /// Set one real GTA VI 1.0.2.1 player stat or character attribute live.
+    SetPlayerStat { stat: PlayerStatKind, value: i32 },
+    /// Refresh live player stats & attributes from the game.
+    RefreshPlayerStats,
+    /// Deduct real in-game pocket cash after a confirmed purchase.
+    SpendGameCash { amount: i64 },
 }
 
 #[derive(Clone, Debug)]
@@ -231,6 +369,12 @@ pub struct LiveGameSnapshot {
     pub camera_settled: bool,
     /// A clothing preview/equip/restore job is streaming or queued.
     pub clothing_busy: bool,
+    /// Live in-game pocket cash balance (None when wallet routines aren't ready).
+    pub game_cash: Option<i64>,
+    /// Live GTA VI 1.0.2.1 player stats & character attributes.
+    pub player_stats: PlayerStatsSnapshot,
+    /// Compact per-feature live self-test summary for the debug report.
+    pub self_test_summary: String,
 }
 
 impl Default for LiveGameSnapshot {
@@ -253,6 +397,9 @@ impl Default for LiveGameSnapshot {
             wardrobe_last_status: String::new(),
             camera_settled: false,
             clothing_busy: false,
+            game_cash: None,
+            player_stats: PlayerStatsSnapshot::EMPTY,
+            self_test_summary: String::new(),
             leaked_assets_released: 0,
             last_error: None,
         }
@@ -274,6 +421,8 @@ struct PendingWear {
     best_effort: bool,
     last_request: Instant,
     skipped: usize,
+    /// Transient WEAR_NATIVE busy retries on the current resident piece.
+    wear_retries: u8,
     /// Rollback reports the original failed commit when it finishes.
     rollback_error: Option<String>,
 }
@@ -340,6 +489,9 @@ static BRIDGE: Mutex<BridgeState> = Mutex::new(BridgeState {
         wardrobe_last_status: String::new(),
         camera_settled: false,
         clothing_busy: false,
+        game_cash: None,
+        player_stats: PlayerStatsSnapshot::EMPTY,
+        self_test_summary: String::new(),
         leaked_assets_released: 0,
         last_error: None,
     },
@@ -597,6 +749,38 @@ pub unsafe fn script_tick<F, S>(
         }
     }
 
+    // 0b. Periodically sample real in-game cash, real GTA VI 1.0.2.1 stats, and self-test status.
+    {
+        static LAST_POLL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let prev = LAST_POLL_MS.load(Ordering::Relaxed);
+        if ped_ref[0] != 0 && (prev == 0 || now_ms.saturating_sub(prev) >= 1000) {
+            LAST_POLL_MS.store(now_ms, Ordering::Relaxed);
+            if let Ok(wal) = Wallet::checked(base, size) {
+                let cash = unsafe { wal.cash_balance() };
+                if (0..=2_000_000_000).contains(&cash) {
+                    b.snapshot.game_cash = Some(cash);
+                }
+            }
+            if who == 0 || who == 1 {
+                let sampled = read_player_stats(who as usize, ped_ref, &mut call_native);
+                b.snapshot.player_stats = sampled;
+            }
+            b.snapshot.self_test_summary = format!(
+                "metaped={} bodyshape={} pose={} stats_natives={} attr_natives={} cash={}",
+                if metaped_ready { "PASS" } else { "FAIL" },
+                if bodyshape_ok { "PASS" } else { "FAIL" },
+                if pose_helpers { "PASS" } else { "FAIL" },
+                if b.snapshot.player_stats.stat_natives_ok { "PASS" } else { "UNSUPPORTED" },
+                if b.snapshot.player_stats.attr_natives_ok { "PASS" } else { "UNSUPPORTED" },
+                b.snapshot.game_cash.map(|c| format!("${c}")).unwrap_or_else(|| "UNAVAILABLE".into()),
+            );
+        }
+    }
+
     // 1. Tick scripted preview camera on the script thread.
     unsafe { b.camera.tick(ped_ref, &mut call_native) };
     b.snapshot.camera_settled = b.camera.settled && b.camera.rendering;
@@ -785,9 +969,13 @@ pub unsafe fn script_tick<F, S>(
             let mut failed: Option<String> = None;
             if let Some(key) = pending.current_key {
                 if unsafe { mp.resident(&key) } {
-                    let wore = call_native(WEAR_NATIVE, &args_wear_native(ped_ref, &key))
-                        .is_ok_and(|r| r[0] & 0xff != 0);
+                    // Match Kerosene metaped.cpp:1391: hold a request ref right before
+                    // WEAR_NATIVE so a recently unequipped asset isn't evicted mid-call.
+                    let _ = unsafe { mp.request(&key) };
+                    let wear_res = call_native(WEAR_NATIVE, &args_wear_native(ped_ref, &key));
+                    let wore = wear_res.as_ref().is_ok_and(|r| r[0] & 0xff != 0);
                     if wore {
+                        pending.wear_retries = 0;
                         if pending.is_preview {
                             b.preview_applied_hashes.push(key.item);
                             b.preview_streamed.push(key);
@@ -802,8 +990,21 @@ pub unsafe fn script_tick<F, S>(
                             Ok(false) => finished = true,
                             Err(e) => failed = Some(e),
                         }
+                    } else if wear_res.is_ok() && pending.wear_retries < 6 {
+                        pending.wear_retries += 1;
                     } else {
-                        failed = Some(format!("Game rejected item 0x{:08X}", key.item));
+                        let detail = match &wear_res {
+                            Err(e) => format!("native error: {e}"),
+                            Ok(r) => format!(
+                                "returned 0 (r0=0x{:X}, key_lo=0x{:016X}, key_hi=0x{:08X})",
+                                r[0], key.key_lo, key.key_hi
+                            ),
+                        };
+                        diag_log(format!(
+                            "dress: WEAR_NATIVE failed for 0x{:08X}: {detail}",
+                            key.item
+                        ));
+                        failed = Some(format!("Game rejected item 0x{:08X} ({detail})", key.item));
                     }
                 } else if pending.started_at.elapsed() >= STREAM_TIMEOUT {
                     failed = Some(format!(
@@ -990,6 +1191,40 @@ pub unsafe fn script_tick<F, S>(
                 b.morphs.face_pct = face_pct;
                 b.morphs.fit_cm = fit_cm;
                 b.morphs_dirty = true;
+            }
+            BridgeCmd::SetPlayerStat { stat, value } => {
+                if who == 0 || who == 1 {
+                    match write_player_stat(who as usize, ped_ref, stat, value, &mut call_native) {
+                        Ok(applied) => {
+                            b.snapshot.player_stats.set(stat, applied);
+                            diag_log(format!("stats: set {} = {applied} (char {who})", stat.key()));
+                        }
+                        Err(e) => {
+                            diag_log(format!("stats: failed to set {}: {e}", stat.key()));
+                        }
+                    }
+                }
+            }
+            BridgeCmd::RefreshPlayerStats => {
+                if (who == 0 || who == 1) && ped_ref[0] != 0 {
+                    b.snapshot.player_stats = read_player_stats(who as usize, ped_ref, &mut call_native);
+                }
+            }
+            BridgeCmd::SpendGameCash { amount } => {
+                if amount > 0 && ped_ref[0] != 0 {
+                    match Wallet::checked(base, size) {
+                        Ok(wal) => match unsafe { wal.spend_cash(amount) } {
+                            Ok(after) => {
+                                b.snapshot.game_cash = Some(after);
+                                diag_log(format!("wallet: spent ${amount}, remaining game cash ${after}"));
+                            }
+                            Err(e) => {
+                                diag_log(format!("wallet: spend ${amount} skipped: {e}"));
+                            }
+                        },
+                        Err(e) => diag_log(format!("wallet: unavailable for spend: {e}")),
+                    }
+                }
             }
             BridgeCmd::SyncFromGame => {
                 if let Some(ref mp) = mp
@@ -1572,6 +1807,7 @@ fn new_job(
         best_effort: is_restore,
         last_request: now,
         skipped: 0,
+        wear_retries: 0,
         rollback_error: None,
     }
 }
@@ -1822,6 +2058,141 @@ fn rollback_commit<F>(
     let mut rollback = new_job(p.id, false, true, p.items, missing, p.is_outfit);
     rollback.rollback_error = Some(err);
     install_job(b, mp, ped_ref, rollback);
+}
+
+fn stat_key_for(who: usize, kind: PlayerStatKind) -> Option<[u32; 4]> {
+    let skill_hash = match kind {
+        PlayerStatKind::Strength => 0xBA36_579Au32,
+        PlayerStatKind::Cardio => 0x151F_A137u32,
+        PlayerStatKind::Focus => 0xE391_E9E5u32,
+        _ => return None,
+    };
+    let scope = *CHAR_SCOPES.get(who)?;
+    Some([0x29BF_0DEEu32, skill_hash, scope, u32::MAX])
+}
+
+fn attr_id_for(kind: PlayerStatKind) -> Option<i32> {
+    match kind {
+        PlayerStatKind::MaxHealth => Some(ATTR_MAX_HEALTH),
+        PlayerStatKind::MaxStamina => Some(ATTR_MAX_STAMINA),
+        PlayerStatKind::Muscle => Some(ATTR_MUSCLE),
+        PlayerStatKind::Weight => Some(ATTR_WEIGHT),
+        _ => None,
+    }
+}
+
+fn read_player_stats<F>(who: usize, ped_ref: [u64; 2], call_native: &mut F) -> PlayerStatsSnapshot
+where
+    F: FnMut(u64, &[u64]) -> Result<[u64; 4], String>,
+{
+    let mut out = PlayerStatsSnapshot::EMPTY;
+    if who > 1 {
+        return out;
+    }
+
+    for kind in [PlayerStatKind::Strength, PlayerStatKind::Cardio, PlayerStatKind::Focus] {
+        if let Some(mut key) = stat_key_for(who, kind) {
+            let key_ptr = key.as_mut_ptr() as u64;
+            let valid = call_native(STAT_ID_IS_VALID, &[key_ptr])
+                .is_ok_and(|r| r[0] & 0xFF != 0);
+            if valid {
+                out.stat_natives_ok = true;
+                #[repr(align(16))]
+                struct AlignedI64(i64);
+                let mut val = AlignedI64(-1);
+                if call_native(STAT_ID_GET_INT, &[key_ptr, &mut val.0 as *mut i64 as u64])
+                    .is_ok_and(|r| r[0] & 0xFF != 0)
+                    && val.0 >= 0
+                {
+                    let (lo, hi) = kind.range(who == 1);
+                    out.set(kind, ((val.0 as i32) + 1).clamp(lo, hi));
+                }
+            }
+        }
+    }
+
+    let char_id = call_native(CHAR_ID_NATIVE, &[u64::from(CHAR_HASHES[who])])
+        .ok()
+        .map(|r| r[0] as u32 as i32)
+        .filter(|&id| id >= 0);
+
+    for kind in [
+        PlayerStatKind::MaxHealth,
+        PlayerStatKind::MaxStamina,
+        PlayerStatKind::Muscle,
+        PlayerStatKind::Weight,
+    ] {
+        let Some(attr) = attr_id_for(kind) else { continue };
+        let rank = if let Some(cid) = char_id {
+            call_native(CHAR_ATTR_GET, &[cid as u64, attr as u64])
+                .ok()
+                .map(|r| r[0] as u32 as i32)
+        } else if ped_ref[0] != 0 {
+            call_native(GET_ATTRIBUTE_RANK, &[ped_ref[0], ped_ref[1], attr as u64])
+                .ok()
+                .map(|r| r[0] as u32 as i32)
+        } else {
+            None
+        };
+        if let Some(v) = rank.filter(|&r| (0..=1000).contains(&r)) {
+            out.attr_natives_ok = true;
+            out.set(kind, v.clamp(0, 100));
+        }
+    }
+    out
+}
+
+fn write_player_stat<F>(
+    who: usize,
+    ped_ref: [u64; 2],
+    kind: PlayerStatKind,
+    value: i32,
+    call_native: &mut F,
+) -> Result<i32, String>
+where
+    F: FnMut(u64, &[u64]) -> Result<[u64; 4], String>,
+{
+    if who > 1 {
+        return Err("Stats only apply to Jason and Lucia".into());
+    }
+    let (lo, hi) = kind.range(who == 1);
+    let clamped = value.clamp(lo, hi);
+
+    if let Some(mut key) = stat_key_for(who, kind) {
+        let key_ptr = key.as_mut_ptr() as u64;
+        let valid = call_native(STAT_ID_IS_VALID, &[key_ptr])
+            .is_ok_and(|r| r[0] & 0xFF != 0);
+        if !valid {
+            return Err(format!("Stat {} is not valid on this build", kind.key()));
+        }
+        let game_level = (clamped - 1).max(0);
+        call_native(STAT_ID_SET_INT, &[key_ptr, game_level as u64])?;
+        return Ok(clamped);
+    }
+
+    if let Some(attr) = attr_id_for(kind) {
+        let mut wrote = false;
+        if let Ok(r) = call_native(CHAR_ID_NATIVE, &[u64::from(CHAR_HASHES[who])]) {
+            let cid = r[0] as u32 as i32;
+            if cid >= 0 {
+                let _ = call_native(CHAR_ATTR_SET, &[cid as u64, attr as u64, clamped as u64]);
+                wrote = true;
+            }
+        }
+        if ped_ref[0] != 0 {
+            let _ = call_native(
+                SET_ATTRIBUTE_BASE_RANK,
+                &[ped_ref[0], ped_ref[1], attr as u64, clamped as u64],
+            );
+            wrote = true;
+        }
+        if wrote {
+            return Ok(clamped);
+        }
+        return Err(format!("Attribute {} natives unavailable", kind.key()));
+    }
+
+    Err("Unknown stat".into())
 }
 
 #[cfg(test)]

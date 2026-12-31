@@ -19,6 +19,32 @@ use crate::game::bodysor_bridge::{self, BridgeCmd, BridgeResultKind};
 use super::theme::*;
 use super::{BodySorStudio, PendingCommit};
 
+#[cfg(windows)]
+fn stat_kind_for_idx(idx: usize) -> Option<bodysor_bridge::PlayerStatKind> {
+    bodysor_bridge::PlayerStatKind::ALL.get(idx).copied()
+}
+
+fn stat_key_for_idx(idx: usize) -> &'static str {
+    match idx {
+        0 => "strength",
+        1 => "cardio",
+        2 => "focus",
+        3 => "max_health",
+        4 => "max_stamina",
+        5 => "muscle",
+        6 => "weight",
+        _ => "unknown",
+    }
+}
+
+fn stat_range_for_idx(idx: usize, is_lucia: bool) -> (i32, i32) {
+    match idx {
+        0 => (1, if is_lucia { 5 } else { 4 }),
+        1 | 2 => (1, 4),
+        _ => (0, 100),
+    }
+}
+
 pub fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -255,6 +281,14 @@ impl BodySorStudio {
                 face_pct: self.face_sliders_pct,
                 fit_cm: self.fit_sliders_cm,
             });
+            let prof = self.state.active_profile();
+            for idx in 0..7usize {
+                if let Some(&saved) = prof.player_stats.get(stat_key_for_idx(idx))
+                    && let Some(kind) = stat_kind_for_idx(idx)
+                {
+                    bodysor_bridge::enqueue(BridgeCmd::SetPlayerStat { stat: kind, value: saved });
+                }
+            }
         }
     }
 
@@ -347,6 +381,18 @@ impl BodySorStudio {
                 #[cfg(windows)]
                 bodysor_bridge::enqueue(BridgeCmd::SetFaceSlider { idx, pct });
             }
+            DragTarget::Stat(idx) if idx < 7 => {
+                let is_lucia = matches!(self.state.active_character, bodysor_core::state::CharacterId::Lucia);
+                let (lo, hi) = stat_range_for_idx(idx, is_lucia);
+                let step = if idx < 3 { 1 } else { 5 };
+                let val = (self.player_stats[idx] + (dir as i32) * step).clamp(lo, hi);
+                self.player_stats[idx] = val;
+                #[cfg(windows)]
+                if let Some(kind) = stat_kind_for_idx(idx) {
+                    bodysor_bridge::enqueue(BridgeCmd::SetPlayerStat { stat: kind, value: val });
+                }
+            }
+            DragTarget::Stat(_) => {}
         }
         self.version = self.version.wrapping_add(1);
     }
@@ -459,6 +505,20 @@ impl BodySorStudio {
                 #[cfg(windows)]
                 bodysor_bridge::enqueue(BridgeCmd::SetFaceSlider { idx, pct });
             }
+            DragTarget::Stat(idx) if idx < 7 => {
+                let is_lucia = matches!(self.state.active_character, bodysor_core::state::CharacterId::Lucia);
+                let (lo, hi) = stat_range_for_idx(idx, is_lucia);
+                let val = (lo as f32 + t * (hi - lo) as f32).round() as i32;
+                let val = val.clamp(lo, hi);
+                if val != self.player_stats[idx] {
+                    self.player_stats[idx] = val;
+                    #[cfg(windows)]
+                    if let Some(kind) = stat_kind_for_idx(idx) {
+                        bodysor_bridge::enqueue(BridgeCmd::SetPlayerStat { stat: kind, value: val });
+                    }
+                }
+            }
+            DragTarget::Stat(_) => {}
         }
         self.version = self.version.wrapping_add(1);
     }
@@ -479,13 +539,16 @@ impl BodySorStudio {
                 self.cam_preset, self.cam_yaw, self.cam_zoom
             ),
             runtime_summary: format!(
-                "connected={} metaped={} bodyshape={} pose_morphs={} worn={} dress_anim={} wardrobe_sync(supported={} synced={} pending={} failed={} pool={}/{}) share_backend={}",
+                "connected={} metaped={} bodyshape={} pose_morphs={} worn={} dress_anim={} paint_ms(avg={:.2} max={:.2}) self_test=[{}] wardrobe_sync(supported={} synced={} pending={} failed={} pool={}/{}) share_backend={}",
                 self.game_connected,
                 self.metaped_ready,
                 self.bodyshape_ready,
                 self.pose_morphs_ready,
                 self.live_worn_count,
                 self.state.settings.dress_animation,
+                self.paint_ms_avg,
+                self.paint_ms_max,
+                self.self_test_summary,
                 self.wardrobe_sync_supported,
                 self.state.synced_wardrobe_items.len(),
                 self.wardrobe_pending_count,
@@ -859,6 +922,15 @@ impl BodySorStudio {
                         #[cfg(windows)]
                         bodysor_bridge::enqueue(BridgeCmd::SetFaceSlider { idx: i, pct: 0.0 });
                     }
+                    DragTarget::Stat(i) if i < 7 => {
+                        let def = if i < 3 { 1 } else { 50 };
+                        self.player_stats[i] = def;
+                        #[cfg(windows)]
+                        if let Some(kind) = stat_kind_for_idx(i) {
+                            bodysor_bridge::enqueue(BridgeCmd::SetPlayerStat { stat: kind, value: def });
+                        }
+                    }
+                    DragTarget::Stat(_) => {}
                 }
             }
             HitAction::SaveSliders => {
@@ -872,9 +944,13 @@ impl BodySorStudio {
                 for (i, c) in FIT_CONTROLS.iter().enumerate() {
                     self.state.set_fit_slider(c.key, self.fit_sliders_cm[i]);
                 }
+                for idx in 0..7usize {
+                    let val = self.player_stats[idx];
+                    self.state.active_profile_mut().player_stats.insert(stat_key_for_idx(idx).to_string(), val);
+                }
                 self.sliders_dirty = false;
                 self.persist();
-                self.toast("Saved body, height, fit & face sliders", false);
+                self.toast("Saved body, height, fit, face & stat sliders", false);
             }
             HitAction::CancelSliders => {
                 self.load_sliders_from_profile();
@@ -1572,6 +1648,7 @@ impl BodySorStudio {
                 match commit {
                     PendingCommit::Item { item_id, buy, .. } => {
                         if buy {
+                            let before_bal = self.state.wallet_balance;
                             if let Err(e) = purchase_item(&mut self.state, &self.catalog, item_id) {
                                 self.detail_toast(
                                     &format!("Purchase error: {e:?}"),
@@ -1579,6 +1656,10 @@ impl BodySorStudio {
                                     true,
                                 );
                                 continue;
+                            }
+                            let spent = before_bal.saturating_sub(self.state.wallet_balance);
+                            if spent > 0 && !self.state.settings.free_mode {
+                                bodysor_bridge::enqueue(BridgeCmd::SpendGameCash { amount: spent as i64 });
                             }
                         } else if self.state.settings.free_mode {
                             self.state.owned_items.insert(item_id);
@@ -1604,6 +1685,7 @@ impl BodySorStudio {
                         ..
                     } => {
                         if buy {
+                            let before_bal = self.state.wallet_balance;
                             if let Err(e) =
                                 purchase_outfit(&mut self.state, &self.catalog, &outfit_id)
                             {
@@ -1613,6 +1695,10 @@ impl BodySorStudio {
                                     true,
                                 );
                                 continue;
+                            }
+                            let spent = before_bal.saturating_sub(self.state.wallet_balance);
+                            if spent > 0 && !self.state.settings.free_mode {
+                                bodysor_bridge::enqueue(BridgeCmd::SpendGameCash { amount: spent as i64 });
                             }
                         }
                         for it in items {
