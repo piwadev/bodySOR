@@ -1,17 +1,19 @@
 // bodySOR — standalone Windows trainer loader (built on CptnTrainer, Copyright (C) 2025-2026 CptnMath, AGPL-3.0).
-//! Single-page custom-drawn Win32 loader: Installation + Changelog + smart Update banner.
+//! bodySOR v0.09 loader window: a borderless launcher in the bodySOR v0.08 style
+//! (matte charcoal, red neon edge, red "b" badge, Inter, angled red streaks).
+//! Install, update, zip, debug report, language and changelog behaviour are unchanged.
 
 use super::*;
 use crate::changelog::{self, Entry, LineKind};
 use crate::lang::{self, Lang};
 use crate::update;
 use std::ptr::null_mut;
-use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush,
     DEFAULT_CHARSET, DEFAULT_GUI_FONT, DeleteDC, DeleteObject, EndPaint, FillRect, GetStockObject,
     HDC, HGDIOBJ, InvalidateRect, PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor, SRCCOPY,
-    TRANSPARENT, TextOutW, UpdateWindow,
+    TRANSPARENT, TextOutW,
 };
 use windows_sys::Win32::Graphics::Gdi as gdi;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -24,70 +26,61 @@ struct TRACKMOUSEEVENT {
     hwndTrack: HWND,
     dwHoverTime: u32,
 }
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn TrackMouseEvent(e: *mut TRACKMOUSEEVENT) -> i32;
+}
 
 #[link(name = "user32")]
 unsafe extern "system" {
-    fn TrackMouseEvent(lpEventTrack: *mut TRACKMOUSEEVENT) -> i32;
+    fn UpdateWindow(hwnd: HWND) -> i32;
+    fn ScreenToClient(hwnd: HWND, pt: *mut POINT) -> i32;
+    fn GetKeyState(vk: i32) -> i16;
 }
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_DPICHANGED_MSG: u32 = 0x02E0;
+const WM_XBUTTONDOWN_MSG: u32 = 0x020B;
+const WM_GETMINMAXINFO_MSG: u32 = 0x0024;
+const TIMER_ANIM: usize = 1;
+const TIMER_POLL: usize = 2;
+const TIMER_PAD: usize = 3;
 
-// ---------------------------------------------------------------------
-// Layout — logical pixels, scaled by app.scale at paint time.
-// ---------------------------------------------------------------------
+// Logical layout (96 DPI units).
+const W: i32 = 880;
+const H: i32 = 576;
+const TITLE_H: i32 = 40;
+const LX: i32 = 24;
+const LW: i32 = 392;
+const RX: i32 = 432;
+const RW: i32 = 424;
+const HERO_Y: i32 = 52;
+const HERO_H: i32 = 208;
+const CARDS_Y: i32 = 268;
+const CARD_H: i32 = 54;
+const UPD_Y: i32 = 388;
+const UPD_H: i32 = 78;
+const LINKS_Y: i32 = 474;
+const LINKS_H: i32 = 78;
+const CL_Y: i32 = 52;
+const CL_H: i32 = 500;
+const CL_ROW: i32 = 19;
 
-const W: i32 = 720;
-const H: i32 = 680;
-const PAD: i32 = 24;
-
-// Header controls
-const LANG_X: i32 = PAD;
-const LANG_Y: i32 = 22;
-const LANG_W: i32 = 82;
-const LANG_H: i32 = 30;
-const DROP_W: i32 = 160;
-const DROP_ROW: i32 = 32;
-const DROP_PAD: i32 = 4;
-const DROP_TOP: i32 = LANG_Y + LANG_H + 6;
-
-const CHECK_W: i32 = 138;
-const CHECK_H: i32 = 30;
-const CHECK_X: i32 = W - PAD - CHECK_W;
-const CHECK_Y: i32 = 22;
-
-const DBG_W: i32 = 86;
-const DBG_H: i32 = 30;
-const DBG_X: i32 = CHECK_X - 8 - DBG_W;
-const DBG_Y: i32 = 22;
-
-const ZIP_W: i32 = 114;
-const ZIP_H: i32 = 30;
-const ZIP_X: i32 = DBG_X - 8 - ZIP_W;
-const ZIP_Y: i32 = 22;
-
-// Dynamic Update Banner (only shown when a newer release is available)
-const UPD_CARD_Y: i32 = 96;
-const UPD_CARD_H: i32 = 96;
-
-// Installation card
-const INST_CARD_H: i32 = 176;
-
-// Palette (GDI COLORREF is 0x00BBGGRR)
 const fn rgb(r: u32, g: u32, b: u32) -> COLORREF {
-    r | (g << 8) | (b << 16)
+    (r | (g << 8) | (b << 16)) as COLORREF
 }
 
-const WHITE: COLORREF = rgb(244, 248, 252);
-const SOFT: COLORREF = rgb(186, 202, 220);
-const MUTED: COLORREF = rgb(116, 136, 158);
-const CYAN: COLORREF = rgb(34, 211, 238);
-const BLUE: COLORREF = rgb(56, 168, 255);
-const GREEN: COLORREF = rgb(44, 232, 152);
-const AMBER: COLORREF = rgb(248, 194, 72);
-const RED: COLORREF = rgb(248, 102, 118);
+const WHITE: COLORREF = rgb(244, 242, 240);
+const SOFT: COLORREF = rgb(200, 197, 194);
+const MUTED: COLORREF = rgb(142, 138, 136);
+const RED_BRIGHT: COLORREF = rgb(255, 72, 82);
+const GREEN: COLORREF = rgb(74, 214, 140);
+const AMBER: COLORREF = rgb(244, 184, 76);
+const ERRCOL: COLORREF = rgb(255, 96, 104);
 
+const REGULAR: i32 = 400;
+const MEDIUM: i32 = 500;
 const SEMI: i32 = 600;
-const BOLD: i32 = 700;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tone {
@@ -96,7 +89,7 @@ enum Tone {
     Err,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Hover {
     None,
     Lang,
@@ -108,16 +101,28 @@ enum Hover {
     InstallBtn,
     BrowseBtn,
     UninstallBtn,
+    ReportsLink,
+    DataLink,
+    MinBtn,
+    CloseBtn,
+    Changelog,
 }
 
-const FADE_COUNT: usize = 7;
-const FADE_LANG: usize = 0;
-const FADE_DEBUG: usize = 1;
-const FADE_CHECK: usize = 2;
-const FADE_ZIP: usize = 3;
-const FADE_UPDATE_BIG: usize = 4;
-const FADE_INSTALL: usize = 5;
-const FADE_UNINSTALL: usize = 6;
+/// Keyboard/controller focus order.
+const FOCUS_ORDER: [Hover; 12] = [
+    Hover::InstallBtn,
+    Hover::BrowseBtn,
+    Hover::UninstallBtn,
+    Hover::UpdateBigBtn,
+    Hover::CheckBtn,
+    Hover::ZipBtn,
+    Hover::DebugBtn,
+    Hover::ReportsLink,
+    Hover::DataLink,
+    Hover::Lang,
+    Hover::MinBtn,
+    Hover::CloseBtn,
+];
 
 enum Updated {
     Checked(Result<update::Found, String>),
@@ -131,13 +136,21 @@ enum InstallMsg {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreviewGame {
+    Auto,
+    NotRunning,
+    Running,
+    Loaded,
+}
+
 struct App {
     hwnd: HWND,
     scale: f32,
     lang_open: bool,
     hover: Hover,
     tracking: bool,
-    fades: [f32; FADE_COUNT],
+    fades: [f32; 12],
     // Installation state
     install_dir: Option<std::path::PathBuf>,
     outdated: bool,
@@ -152,8 +165,26 @@ struct App {
     update_checked_ok: bool,
     update_status_short: String,
     online_changelog: Option<Entry>,
-    // Changelog scroll
-    changelog_scroll: usize,
+    // Changelog scroll (pixels, smoothed)
+    changelog_scroll: f32,
+    changelog_target: f32,
+    // Update activity (presentation only)
+    update_busy_since: Option<std::time::Instant>,
+    update_downloading: bool,
+    update_error: Option<String>,
+    check_failed: bool,
+    // Game detection (presentation only, read-only process scan)
+    game: PreviewGame,
+    game_checked: Option<std::time::Instant>,
+    // Input / focus
+    focus: Option<Hover>,
+    pressed: Hover,
+    pad_prev: u16,
+    pad_connected: bool,
+    anim_start: std::time::Instant,
+    last_tick: std::time::Instant,
+    preview_mode: bool,
+    preview_pulse: f32,
     // Preview override for synthetic update banner
     preview_update_tag: Option<String>,
     preview_update_notes: Vec<String>,
@@ -166,160 +197,66 @@ impl App {
             || self.preview_update_tag.is_some()
     }
 
-    fn inst_card_y(&self) -> i32 {
-        if self.has_update_banner() {
-            UPD_CARD_Y + UPD_CARD_H + 12
-        } else {
-            96
-        }
-    }
-
-    fn changelog_card_y(&self) -> i32 {
-        self.inst_card_y() + INST_CARD_H + 12
-    }
-
-    fn changelog_card_h(&self) -> i32 {
-        (H - 18 - self.changelog_card_y()).max(140)
-    }
-
-    fn update_big_rect(&self) -> (i32, i32, i32, i32) {
-        let bw = 204;
-        let bh = 44;
-        let bx = W - PAD - 16 - bw;
-        let by = UPD_CARD_Y + (UPD_CARD_H - bh) / 2;
-        (bx, by, bw, bh)
-    }
-
-    fn inst_btn_rects(&self) -> ((i32, i32, i32, i32), (i32, i32, i32, i32), (i32, i32, i32, i32)) {
-        let y = self.inst_card_y() + 92;
-        let h = 44;
-        let x1 = PAD + 16;
-        let w1 = 264;
-        let x2 = x1 + w1 + 12;
-        let w2 = 164;
-        let x3 = x2 + w2 + 12;
-        let w3 = (W - PAD - 16) - x3;
-        ((x1, y, w1, h), (x2, y, w2, h), (x3, y, w3, h))
+    fn update_tag(&self) -> String {
+        self.update_ready
+            .as_ref()
+            .map(|r| r.tag.clone())
+            .or_else(|| self.update_manual_tag.clone())
+            .or_else(|| self.preview_update_tag.clone())
+            .unwrap_or_else(|| "new".into())
     }
 }
 
-// ---------------------------------------------------------------------
-// Entry point
-// ---------------------------------------------------------------------
-
-pub fn run() {
-    update::cleanup();
-    unsafe {
-        let instance = GetModuleHandleW(null_mut());
-        let class_name = wide("bodySOR_Loader_v1");
-        let wc = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(wndproc),
-            cbClsExtra: 0,
-            cbWndExtra: 0,
-            hInstance: instance,
-            hIcon: LoadIconW(instance, 1 as *const u16),
-            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hbrBackground: null_mut(),
-            lpszMenuName: null_mut(),
-            lpszClassName: class_name.as_ptr(),
-        };
-        RegisterClassW(&wc);
-
-        let scale = screen_scale();
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: px(scale, W),
-            bottom: px(scale, H),
-        };
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        AdjustWindowRect(&mut rect, style, 0);
-        let win_w = rect.right - rect.left;
-        let win_h = rect.bottom - rect.top;
-        let sx = (GetSystemMetrics(SM_CXSCREEN) - win_w) / 2;
-        let sy = (GetSystemMetrics(SM_CYSCREEN) - win_h) / 2;
-
-        let dir = installed_dir();
-        let outdated = dir.as_deref().is_some_and(install_outdated);
-        let mut app = Box::new(App {
-            hwnd: null_mut(),
-            scale,
-            lang_open: false,
-            hover: Hover::None,
-            tracking: false,
-            fades: [0.0; FADE_COUNT],
-            install_dir: dir.clone(),
-            outdated,
-            install_busy: false,
-            install_status: if let Some(ref d) = dir {
-                if outdated {
-                    format!("Refreshing installed trainer DLL to {}…", update::VERSION)
-                } else {
-                    format!("Ready in {} — press F8 (or RB + A) in game.", shorten(&d.display().to_string(), 46))
-                }
-            } else {
-                "Pick your game folder (e.g. vodka-continued) to install bodySOR.".into()
-            },
-            install_tone: if dir.is_some() && !outdated { Tone::Ok } else { Tone::Neutral },
-            install_rx: None,
-            update_rx: None,
-            update_ready: None,
-            update_manual_tag: None,
-            update_checked_ok: false,
-            update_status_short: String::new(),
-            online_changelog: None,
-            changelog_scroll: 0,
-            preview_update_tag: None,
-            preview_update_notes: Vec::new(),
-        });
-
-        let hwnd = CreateWindowExW(
-            0,
-            class_name.as_ptr(),
-            wide("bodySOR").as_ptr(),
-            style,
-            sx.max(0),
-            sy.max(0),
-            win_w,
-            win_h,
-            null_mut(),
-            null_mut(),
-            instance,
-            null_mut(),
-        );
-        if hwnd.is_null() {
-            return;
-        }
-        app.hwnd = hwnd;
-
-        // Post-update automatic DLL refresh: if an existing install has an older DLL,
-        // update it right away so users never stay stuck on the previous version's DLL.
-        if let Some(d) = dir {
+fn base_app(scale: f32) -> App {
+    let dir = installed_dir();
+    let outdated = dir.as_deref().is_some_and(install_outdated);
+    App {
+        hwnd: null_mut(),
+        scale,
+        lang_open: false,
+        hover: Hover::None,
+        tracking: false,
+        fades: [0.0; 12],
+        install_dir: dir.clone(),
+        outdated,
+        install_busy: false,
+        install_status: if let Some(ref d) = dir {
             if outdated {
-                start_install(&mut app, d, true);
+                format!("Refreshing installed trainer DLL to {}…", update::VERSION)
+            } else {
+                format!("Ready in {} — press F3 in game.", shorten(&d.display().to_string(), 46))
             }
-        }
-
-        // Background online update check on startup.
-        start_update_check(&mut app, true);
-
-        let raw = Box::into_raw(app);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
-        SetTimer(hwnd, 1, 16, None);
-        ShowWindow(hwnd, SW_SHOW);
-        UpdateWindow(hwnd);
-
-        let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-        KillTimer(hwnd, 1);
-        let _ = Box::from_raw(raw);
+        } else {
+            "Choose your game folder to install bodySOR.".into()
+        },
+        install_tone: if dir.is_some() && !outdated { Tone::Ok } else { Tone::Neutral },
+        install_rx: None,
+        update_rx: None,
+        update_ready: None,
+        update_manual_tag: None,
+        update_checked_ok: false,
+        update_status_short: String::new(),
+        online_changelog: None,
+        changelog_scroll: 0.0,
+        changelog_target: 0.0,
+        update_busy_since: None,
+        update_downloading: false,
+        update_error: None,
+        check_failed: false,
+        game: PreviewGame::Auto,
+        game_checked: None,
+        focus: None,
+        pressed: Hover::None,
+        pad_prev: 0,
+        pad_connected: false,
+        anim_start: std::time::Instant::now(),
+        last_tick: std::time::Instant::now(),
+        preview_mode: false,
+        preview_pulse: 0.6,
+        preview_update_tag: None,
+        preview_update_notes: Vec::new(),
     }
 }
-
 fn start_install(app: &mut App, dir: std::path::PathBuf, auto_refresh: bool) {
     if app.install_busy {
         return;
@@ -376,6 +313,9 @@ fn start_update_install(app: &mut App, release: update::Release) {
         return;
     }
     app.update_status_short = format!("Downloading {}…", release.tag);
+    app.update_busy_since = Some(std::time::Instant::now());
+    app.update_downloading = true;
+    app.update_error = None;
     app.install_status = format!("Downloading and verifying {}…", release.tag);
     app.install_tone = Tone::Neutral;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -390,6 +330,9 @@ fn start_zip_install(app: &mut App, path: std::path::PathBuf) {
         return;
     }
     app.update_status_short = "Installing zip…".into();
+    app.update_busy_since = Some(std::time::Instant::now());
+    app.update_downloading = true;
+    app.update_error = None;
     app.install_status = "Verifying update package…".into();
     app.install_tone = Tone::Neutral;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -438,6 +381,8 @@ unsafe fn drain_workers(hwnd: HWND, app: &mut App) -> bool {
     if let Some(rx) = &app.update_rx {
         if let Ok(msg) = rx.try_recv() {
             app.update_rx = None;
+            app.update_busy_since = None;
+            app.update_downloading = false;
             dirty = true;
             match msg {
                 Updated::Checked(Ok(update::Found::UpToDate)) => {
@@ -446,12 +391,15 @@ unsafe fn drain_workers(hwnd: HWND, app: &mut App) -> bool {
                     app.online_changelog = None;
                     app.update_checked_ok = true;
                     app.update_status_short = "Up to date".into();
+                    app.check_failed = false;
+                    app.update_error = None;
                 }
                 Updated::Checked(Ok(update::Found::NotConnected)) => {
                     app.update_ready = None;
                     app.update_manual_tag = None;
                     app.update_checked_ok = false;
                     app.update_status_short = "Offline".into();
+                    app.check_failed = false;
                 }
                 Updated::Checked(Ok(update::Found::Ready(rel))) => {
                     let parsed = changelog::parse(&format!("## {}\n{}", rel.tag, rel.notes));
@@ -459,6 +407,8 @@ unsafe fn drain_workers(hwnd: HWND, app: &mut App) -> bool {
                     app.update_status_short = format!("{} available", rel.tag);
                     app.update_manual_tag = None;
                     app.update_ready = Some(rel);
+                    app.check_failed = false;
+                    app.update_error = None;
                 }
                 Updated::Checked(Ok(update::Found::Manual(tag))) => {
                     app.update_ready = None;
@@ -468,6 +418,7 @@ unsafe fn drain_workers(hwnd: HWND, app: &mut App) -> bool {
                 Updated::Checked(Err(why)) => {
                     app.update_checked_ok = false;
                     app.update_status_short = "Check failed".into();
+                    app.check_failed = true;
                     log_line(&format!("update check failed: {why}"));
                 }
                 Updated::Installed(Ok(exe)) => {
@@ -483,6 +434,7 @@ unsafe fn drain_workers(hwnd: HWND, app: &mut App) -> bool {
                     app.update_status_short = "Update failed".into();
                     app.install_tone = Tone::Err;
                     app.install_status = format!("Update failed: {why}");
+                    app.update_error = Some(why);
                 }
             }
         }
@@ -490,9 +442,640 @@ unsafe fn drain_workers(hwnd: HWND, app: &mut App) -> bool {
     dirty
 }
 
+
+// ---------------------------------------------------------------------
+// Layout rectangles (logical units)
+// ---------------------------------------------------------------------
+
+const MIN_X: i32 = W - 78;
+const CLOSE_X: i32 = W - 42;
+const WINBTN_Y: i32 = 8;
+const WINBTN_W: i32 = 30;
+const WINBTN_H: i32 = 24;
+
+const PRI_X: i32 = LX + 16;
+const PRI_Y: i32 = HERO_Y + 128;
+const PRI_W: i32 = LW - 32;
+const PRI_H: i32 = 44;
+
+const SEC_Y: i32 = HERO_Y + 176;
+const SEC_H: i32 = 26;
+const SEC_W: i32 = (LW - 32 - 8) / 2;
+const BROWSE_X: i32 = LX + 16;
+const UNINST_X: i32 = BROWSE_X + SEC_W + 8;
+
+const CARD_GAP: i32 = 8;
+const CARD_W: i32 = (LW - CARD_GAP) / 2;
+
+const UPD_BTN_W: i32 = 132;
+const UPD_BTN_H: i32 = 34;
+const UPD_BTN_X: i32 = LX + LW - 16 - UPD_BTN_W;
+const UPD_BTN_Y: i32 = UPD_Y + 36;
+
+const LINK_H: i32 = 28;
+const LINK_GAP: i32 = 8;
+const LINK_W: i32 = (LW - 24 - LINK_GAP * 2) / 3;
+const LINK_X0: i32 = LX + 12;
+const LINK_ROW1: i32 = LINKS_Y + 12;
+const LINK_ROW2: i32 = LINKS_Y + 12 + LINK_H + 8;
+
+fn link_x(col: i32) -> i32 {
+    LINK_X0 + col * (LINK_W + LINK_GAP)
+}
+
+const DROP_ROW: i32 = 24;
+const DROP_PAD: i32 = 6;
+const DROP_W: i32 = 150;
+
+fn drop_top() -> i32 {
+    LINK_ROW1 - DROP_PAD * 2 - lang::COUNT as i32 * DROP_ROW - 4
+}
+
+// ---------------------------------------------------------------------
+// Fonts: Inter, embedded (OFL)
+// ---------------------------------------------------------------------
+
+static FONT_READY: std::sync::Once = std::sync::Once::new();
+
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn AddFontMemResourceEx(
+        pbFont: *const core::ffi::c_void,
+        cbFont: u32,
+        pdv: *mut core::ffi::c_void,
+        pcFonts: *mut u32,
+    ) -> isize;
+}
+
+fn load_fonts() {
+    FONT_READY.call_once(|| {
+        const FONTS: [&[u8]; 3] = [
+            include_bytes!("fonts/Inter-Regular.ttf"),
+            include_bytes!("fonts/Inter-Medium.ttf"),
+            include_bytes!("fonts/Inter-SemiBold.ttf"),
+        ];
+        unsafe {
+            for f in FONTS {
+                let mut n = 0u32;
+                AddFontMemResourceEx(f.as_ptr() as *const _, f.len() as u32, null_mut(), &mut n);
+            }
+        }
+    });
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SetProcessDPIAware() -> i32;
+    fn GetDpiForWindow(hwnd: HWND) -> u32;
+}
+
+fn dpi_scale(hwnd: HWND) -> f32 {
+    unsafe {
+        let mut dpi = 0u32;
+        if !hwnd.is_null() {
+            dpi = GetDpiForWindow(hwnd);
+        }
+        if dpi == 0 {
+            let dc = gdi::GetDC(null_mut());
+            if !dc.is_null() {
+                dpi = gdi::GetDeviceCaps(dc, gdi::LOGPIXELSX as i32) as u32;
+                gdi::ReleaseDC(null_mut(), dc);
+            }
+        }
+        if dpi == 0 {
+            dpi = 96;
+        }
+        (dpi as f32 / 96.0).clamp(1.0, 2.0)
+    }
+}
+
+fn apply_round_region(hwnd: HWND, scale: f32) {
+    unsafe {
+        let mut rc: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut rc);
+        let r = px(scale, 16).max(8);
+        let rgn = gdi::CreateRoundRectRgn(0, 0, rc.right + 1, rc.bottom + 1, r * 2, r * 2);
+        if !rgn.is_null() {
+            gdi::SetWindowRgn(hwnd, rgn, 1);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Game detection (read-only; presentation only)
+// ---------------------------------------------------------------------
+
+fn detect_game() -> PreviewGame {
+    let games: Vec<_> = processes()
+        .into_iter()
+        .filter(|p| {
+            let n = p.exe.to_lowercase();
+            FAVORITES.iter().any(|f| *f == n)
+        })
+        .collect();
+    if games.is_empty() {
+        return PreviewGame::NotRunning;
+    }
+    if games.iter().any(|p| has_trainer_module(p.pid)) {
+        PreviewGame::Loaded
+    } else {
+        PreviewGame::Running
+    }
+}
+
+fn refresh_game(app: &mut App) -> bool {
+    if app.preview_mode || app.game != PreviewGame::Auto && app.preview_mode {
+        return false;
+    }
+    let due = app
+        .game_checked
+        .map(|t| t.elapsed().as_millis() >= 1500)
+        .unwrap_or(true);
+    if !due {
+        return false;
+    }
+    app.game_checked = Some(std::time::Instant::now());
+    let next = detect_game();
+    if app.game == PreviewGame::Auto || app.game != next {
+        let changed = app.game != next;
+        app.game = next;
+        return changed;
+    }
+    false
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Waiting,
+    Ready,
+    GameFound,
+    Injected,
+    UpdateAvailable,
+    Downloading,
+    Installing,
+    Error,
+}
+
+fn phase(app: &App) -> Phase {
+    if app.update_downloading {
+        return Phase::Downloading;
+    }
+    if app.install_tone == Tone::Err || app.update_error.is_some() {
+        return Phase::Error;
+    }
+    if app.install_busy {
+        return Phase::Installing;
+    }
+    if app.has_update_banner() {
+        return Phase::UpdateAvailable;
+    }
+    match app.game {
+        PreviewGame::Loaded => Phase::Injected,
+        PreviewGame::Running => Phase::GameFound,
+        _ => {
+            if app.install_dir.is_some() && !app.outdated {
+                Phase::Ready
+            } else {
+                Phase::Waiting
+            }
+        }
+    }
+}
+
+fn phase_text(app: &App) -> (String, [u8; 3]) {
+    match phase(app) {
+        Phase::Downloading => (
+            if app.update_status_short.is_empty() {
+                "Downloading update".into()
+            } else {
+                app.update_status_short.clone()
+            },
+            [244, 184, 76],
+        ),
+        Phase::Error => ("Something went wrong".into(), [255, 96, 104]),
+        Phase::Installing => ("Installing bodySOR".into(), [244, 184, 76]),
+        Phase::UpdateAvailable => (format!("Update available: {}", app.update_tag()), [244, 184, 76]),
+        Phase::Injected => ("Injected — press F3 in game".into(), [74, 214, 140]),
+        Phase::GameFound => ("Game found".into(), [74, 214, 140]),
+        Phase::Ready => ("Ready — press F3 in game".into(), [74, 214, 140]),
+        Phase::Waiting => {
+            if app.outdated {
+                ("Installed trainer needs a refresh".into(), [244, 184, 76])
+            } else {
+                ("Waiting for GTA VI".into(), [150, 146, 144])
+            }
+        }
+    }
+}
+
+fn primary_label(app: &App) -> &'static str {
+    if app.install_busy {
+        "WORKING…"
+    } else if app.install_dir.is_none() {
+        "INSTALL"
+    } else if app.outdated {
+        "UPDATE TRAINER"
+    } else {
+        "REINSTALL"
+    }
+}
+
+// ---------------------------------------------------------------------
+// Window
+// ---------------------------------------------------------------------
+
+pub fn run() {
+    update::cleanup();
+    load_fonts();
+    unsafe {
+        SetProcessDPIAware();
+        let instance = GetModuleHandleW(null_mut());
+        let class_name = wide("bodySOR_Loader_v2");
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW,
+            lpfnWndProc: Some(wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: instance,
+            hIcon: LoadIconW(instance, 1 as *const u16),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: null_mut(),
+            lpszMenuName: null_mut(),
+            lpszClassName: class_name.as_ptr(),
+        };
+        RegisterClassW(&wc);
+
+        let scale = dpi_scale(null_mut());
+        let win_w = px(scale, W);
+        let win_h = px(scale, H);
+        let sx = (GetSystemMetrics(SM_CXSCREEN) - win_w) / 2;
+        let sy = (GetSystemMetrics(SM_CYSCREEN) - win_h) / 2;
+        let style = WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN;
+
+        let mut app = Box::new(base_app(scale));
+        let dir = app.install_dir.clone();
+        let outdated = app.outdated;
+
+        let hwnd = CreateWindowExW(
+            WS_EX_APPWINDOW,
+            class_name.as_ptr(),
+            wide("bodySOR").as_ptr(),
+            style,
+            sx.max(0),
+            sy.max(0),
+            win_w,
+            win_h,
+            null_mut(),
+            null_mut(),
+            instance,
+            null_mut(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+        app.hwnd = hwnd;
+        let real = dpi_scale(hwnd);
+        if (real - app.scale).abs() > 0.01 {
+            app.scale = real;
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                0,
+                0,
+                px(real, W),
+                px(real, H),
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        apply_round_region(hwnd, app.scale);
+        app.game = detect_game();
+        app.game_checked = Some(std::time::Instant::now());
+
+        if let Some(d) = dir {
+            if outdated {
+                start_install(&mut app, d, true);
+            }
+        }
+        start_update_check(&mut app, true);
+
+        let raw = Box::into_raw(app);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+        SetTimer(hwnd, TIMER_POLL, 500, None);
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        KillTimer(hwnd, TIMER_POLL);
+        KillTimer(hwnd, TIMER_ANIM);
+        KillTimer(hwnd, TIMER_PAD);
+        let _ = Box::from_raw(raw);
+    }
+}
+
+fn open_folder(path: &std::path::Path) {
+    let _ = std::fs::create_dir_all(path);
+    unsafe {
+        windows_sys::Win32::UI::Shell::ShellExecuteW(
+            null_mut(),
+            wide("open").as_ptr(),
+            wide(&path.display().to_string()).as_ptr(),
+            null_mut(),
+            null_mut(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+fn data_dir() -> std::path::PathBuf {
+    crate::log_path()
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+unsafe fn activate(hwnd: HWND, app: &mut App, zone: Hover) {
+    match zone {
+        Hover::Lang => {
+            app.lang_open = !app.lang_open;
+        }
+        Hover::Drop(i) => {
+            if i < lang::COUNT {
+                lang::set_index(i);
+            }
+            app.lang_open = false;
+        }
+        Hover::DebugBtn => save_loader_debug_report(hwnd, app),
+        Hover::CheckBtn => start_update_check(app, false),
+        Hover::ZipBtn => {
+            if let Some(zip_path) = pick_update_zip(hwnd) {
+                start_zip_install(app, zip_path);
+            }
+        }
+        Hover::UpdateBigBtn => {
+            if let Some(rel) = app.update_ready.take() {
+                let tag = rel.tag.clone();
+                if ask_box(
+                    hwnd,
+                    &format!("Download and install bodySOR {tag} now? The loader will restart automatically."),
+                    true,
+                ) {
+                    start_update_install(app, rel);
+                } else {
+                    app.update_ready = Some(rel);
+                }
+            } else if app.update_manual_tag.is_some() {
+                let url = update::page_url();
+                if !url.is_empty() {
+                    open_url(&url);
+                }
+            }
+        }
+        Hover::InstallBtn => {
+            let chosen = match &app.install_dir {
+                Some(d) => Some(d.clone()),
+                None => pick_folder(hwnd),
+            };
+            if let Some(d) = chosen {
+                start_install(app, d, false);
+            }
+        }
+        Hover::BrowseBtn => {
+            if let Some(d) = pick_folder(hwnd) {
+                start_install(app, d, false);
+            }
+        }
+        Hover::UninstallBtn => {
+            if app.install_dir.is_some()
+                && ask_box(hwnd, "Remove bodySOR from the installed game folder?", true)
+            {
+                start_uninstall(app);
+            }
+        }
+        Hover::ReportsLink => open_folder(&data_dir().join("reports")),
+        Hover::DataLink => open_folder(&data_dir()),
+        Hover::MinBtn => {
+            ShowWindow(hwnd, SW_MINIMIZE);
+        }
+        Hover::CloseBtn => {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+        _ => {}
+    }
+    InvalidateRect(hwnd, null_mut(), 0);
+}
+
+fn fade_index(h: Hover) -> Option<usize> {
+    FOCUS_ORDER.iter().position(|x| *x == h)
+}
+
+fn focus_step(app: &mut App, dir: i32) {
+    let n = FOCUS_ORDER.len() as i32;
+    let cur = app.focus.and_then(fade_index).map(|i| i as i32);
+    let mut next = match cur {
+        Some(i) => i + dir,
+        None => {
+            if dir > 0 { 0 } else { n - 1 }
+        }
+    };
+    for _ in 0..n {
+        next = (next + n) % n;
+        let h = FOCUS_ORDER[next as usize];
+        let skip = (h == Hover::UninstallBtn && app.install_dir.is_none())
+            || (h == Hover::UpdateBigBtn && !app.has_update_banner());
+        if !skip {
+            app.focus = Some(h);
+            return;
+        }
+        next += dir;
+    }
+}
+
+fn scroll_by(app: &mut App, rows: f32) {
+    let max = changelog_max_scroll(app);
+    app.changelog_target = (app.changelog_target + rows * CL_ROW as f32).clamp(0.0, max);
+}
+
+fn animating(app: &App) -> bool {
+    if (app.changelog_scroll - app.changelog_target).abs() > 0.4 {
+        return true;
+    }
+    if app.update_downloading || app.install_busy {
+        return true;
+    }
+    if phase(app) == Phase::Ready || phase(app) == Phase::GameFound {
+        return true;
+    }
+    for i in 0..12 {
+        let h = FOCUS_ORDER[i];
+        let goal = if app.hover == h || app.focus == Some(h) || (h == Hover::Lang && app.lang_open) {
+            1.0
+        } else {
+            0.0
+        };
+        if (app.fades[i] - goal).abs() > 0.01 {
+            return true;
+        }
+    }
+    false
+}
+
+fn step_fades(app: &mut App) -> bool {
+    let mut dirty = false;
+    for i in 0..12 {
+        let h = FOCUS_ORDER[i];
+        let goal = if app.hover == h || app.focus == Some(h) || (h == Hover::Lang && app.lang_open) {
+            1.0
+        } else {
+            0.0
+        };
+        let diff = goal - app.fades[i];
+        if diff.abs() > 0.01 {
+            app.fades[i] = (app.fades[i] + diff * 0.28).clamp(0.0, 1.0);
+            dirty = true;
+        } else if app.fades[i] != goal {
+            app.fades[i] = goal;
+            dirty = true;
+        }
+    }
+    let d = app.changelog_target - app.changelog_scroll;
+    if d.abs() > 0.4 {
+        app.changelog_scroll += d * 0.28;
+        dirty = true;
+    } else if app.changelog_scroll != app.changelog_target {
+        app.changelog_scroll = app.changelog_target;
+        dirty = true;
+    }
+    dirty
+}
+
+fn sync_anim_timer(hwnd: HWND, app: &App) {
+    unsafe {
+        if animating(app) {
+            SetTimer(hwnd, TIMER_ANIM, 16, None);
+        } else {
+            KillTimer(hwnd, TIMER_ANIM);
+        }
+    }
+}
+
+// ---- controller (XInput, loaded only if present) ----
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XInputGamepad {
+    buttons: u16,
+    lt: u8,
+    rt: u8,
+    lx: i16,
+    ly: i16,
+    rx: i16,
+    ry: i16,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XInputState {
+    packet: u32,
+    gamepad: XInputGamepad,
+}
+type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
+
+fn xinput_get_state() -> Option<XInputGetStateFn> {
+    use std::sync::OnceLock;
+    static F: OnceLock<Option<usize>> = OnceLock::new();
+    let p = F.get_or_init(|| unsafe {
+        for name in ["xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"] {
+            let m = windows_sys::Win32::System::LibraryLoader::LoadLibraryW(wide(name).as_ptr());
+            if !m.is_null() {
+                let f = windows_sys::Win32::System::LibraryLoader::GetProcAddress(m, c"XInputGetState".as_ptr() as *const u8);
+                if let Some(f) = f {
+                    return Some(f as usize);
+                }
+            }
+        }
+        None
+    });
+    p.map(|p| unsafe { std::mem::transmute::<usize, XInputGetStateFn>(p) })
+}
+
+fn poll_pad(hwnd: HWND, app: &mut App) {
+    let Some(get) = xinput_get_state() else { return };
+    let mut st: XInputState = unsafe { std::mem::zeroed() };
+    let ok = unsafe { get(0, &mut st) } == 0;
+    if !ok {
+        if app.pad_connected {
+            app.pad_connected = false;
+            unsafe { KillTimer(hwnd, TIMER_PAD) };
+        }
+        return;
+    }
+    if !app.pad_connected {
+        app.pad_connected = true;
+    }
+    let mut b = st.gamepad.buttons;
+    if st.gamepad.ly > 16000 {
+        b |= 0x0001;
+    }
+    if st.gamepad.ly < -16000 {
+        b |= 0x0002;
+    }
+    let pressed = b & !app.pad_prev;
+    app.pad_prev = b;
+    if pressed == 0 {
+        return;
+    }
+    unsafe {
+        if pressed & 0x0001 != 0 {
+            // up
+            if app.focus == Some(Hover::Changelog) {
+                scroll_by(app, -2.0);
+            } else {
+                focus_step(app, -1);
+            }
+        }
+        if pressed & 0x0002 != 0 {
+            if app.focus == Some(Hover::Changelog) {
+                scroll_by(app, 2.0);
+            } else {
+                focus_step(app, 1);
+            }
+        }
+        if pressed & (0x0004 | 0x0008) != 0 {
+            focus_step(app, if pressed & 0x0004 != 0 { -1 } else { 1 });
+        }
+        if pressed & 0x1000 != 0 {
+            if let Some(f) = app.focus {
+                activate(hwnd, app, f);
+            } else {
+                app.focus = Some(Hover::InstallBtn);
+            }
+        }
+        if pressed & 0x2000 != 0 && app.lang_open {
+            app.lang_open = false;
+        }
+        if pressed & 0x0200 != 0 {
+            scroll_by(app, 4.0);
+        }
+        if pressed & 0x0100 != 0 {
+            scroll_by(app, -4.0);
+        }
+        InvalidateRect(hwnd, null_mut(), 0);
+        sync_anim_timer(hwnd, app);
+    }
+}
+
 // ---------------------------------------------------------------------
 // Window procedure
 // ---------------------------------------------------------------------
+
+fn client_logical(app: &App, lp: LPARAM) -> (i32, i32) {
+    let lx = ((lp & 0xFFFF) as i16 as f32 / app.scale).round() as i32;
+    let ly = (((lp >> 16) & 0xFFFF) as i16 as f32 / app.scale).round() as i32;
+    (lx, ly)
+}
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
@@ -502,41 +1085,53 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     let app = &mut *ptr;
     match msg {
         WM_TIMER => {
+            let id = wp;
             let mut dirty = drain_workers(hwnd, app);
-            let targets = [
-                app.hover == Hover::Lang || app.lang_open,
-                app.hover == Hover::DebugBtn,
-                app.hover == Hover::CheckBtn,
-                app.hover == Hover::ZipBtn,
-                app.hover == Hover::UpdateBigBtn,
-                app.hover == Hover::InstallBtn,
-                app.hover == Hover::UninstallBtn,
-            ];
-            for i in 0..FADE_COUNT {
-                let goal = if targets[i] { 1.0 } else { 0.0 };
-                let diff = goal - app.fades[i];
-                if diff.abs() > 0.01 {
-                    app.fades[i] = (app.fades[i] + diff * 0.25).clamp(0.0, 1.0);
-                    dirty = true;
-                } else if app.fades[i] != goal {
-                    app.fades[i] = goal;
-                    dirty = true;
+            if id == TIMER_POLL {
+                dirty |= refresh_game(app);
+                // Controller is polled slowly while idle; faster once one is seen.
+                if app.pad_connected {
+                    poll_pad(hwnd, app);
+                } else if GetForegroundWindow() == hwnd {
+                    poll_pad(hwnd, app);
                 }
+            }
+            if id == TIMER_PAD {
+                poll_pad(hwnd, app);
+            }
+            dirty |= step_fades(app);
+            if app.update_downloading || app.install_busy || matches!(phase(app), Phase::Ready | Phase::GameFound) {
+                dirty = true;
             }
             if dirty {
                 InvalidateRect(hwnd, null_mut(), 0);
             }
+            sync_anim_timer(hwnd, app);
             0
         }
+        WM_NCHITTEST => {
+            let mut pt = POINT {
+                x: (lp & 0xFFFF) as i16 as i32,
+                y: ((lp >> 16) & 0xFFFF) as i16 as i32,
+            };
+            ScreenToClient(hwnd, &mut pt);
+            let lx = (pt.x as f32 / app.scale).round() as i32;
+            let ly = (pt.y as f32 / app.scale).round() as i32;
+            if ly >= 0 && ly < TITLE_H && lx < MIN_X - 4 {
+                HTCAPTION as LRESULT
+            } else {
+                HTCLIENT as LRESULT
+            }
+        }
         WM_MOUSEMOVE => {
-            let lx = ((lp & 0xFFFF) as i16 as f32 / app.scale).round() as i32;
-            let ly = (((lp >> 16) & 0xFFFF) as i16 as f32 / app.scale).round() as i32;
+            let (lx, ly) = client_logical(app, lp);
             let next = hit_test(app, lx, ly);
             if next != app.hover {
                 app.hover = next;
-                let hand = next != Hover::None;
+                let hand = !matches!(next, Hover::None | Hover::Changelog);
                 SetCursor(LoadCursorW(null_mut(), if hand { IDC_HAND } else { IDC_ARROW }));
                 InvalidateRect(hwnd, null_mut(), 0);
+                sync_anim_timer(hwnd, app);
             }
             if !app.tracking {
                 let mut tme = TRACKMOUSEEVENT {
@@ -556,34 +1151,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 app.hover = Hover::None;
                 SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
                 InvalidateRect(hwnd, null_mut(), 0);
+                sync_anim_timer(hwnd, app);
             }
             0
         }
         WM_MOUSEWHEEL => {
             let delta = ((wp >> 16) as i16) as i32;
-            let entries = all_changelog_entries(app);
-            let lines = changelog::display_lines(&entries);
-            let shown = changelog_visible_rows(app);
-            let max_scroll = lines.len().saturating_sub(shown.max(1));
-            if delta > 0 {
-                app.changelog_scroll = app.changelog_scroll.saturating_sub(3);
-            } else {
-                app.changelog_scroll = (app.changelog_scroll + 3).min(max_scroll);
-            }
+            scroll_by(app, if delta > 0 { -3.0 } else { 3.0 });
             InvalidateRect(hwnd, null_mut(), 0);
+            sync_anim_timer(hwnd, app);
             0
         }
         WM_LBUTTONDOWN => {
-            let lx = ((lp & 0xFFFF) as i16 as f32 / app.scale).round() as i32;
-            let ly = (((lp >> 16) & 0xFFFF) as i16 as f32 / app.scale).round() as i32;
+            let (lx, ly) = client_logical(app, lp);
             let zone = hit_test(app, lx, ly);
             if app.lang_open {
                 if let Hover::Drop(i) = zone {
-                    if i < lang::COUNT { 
-                        lang::set_index(i);
-                    }
-                    app.lang_open = false;
-                    InvalidateRect(hwnd, null_mut(), 0);
+                    activate(hwnd, app, Hover::Drop(i));
                     return 0;
                 }
                 if zone != Hover::Lang {
@@ -592,70 +1176,77 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     return 0;
                 }
             }
-            match zone {
-                Hover::Lang => {
-                    app.lang_open = !app.lang_open;
-                    InvalidateRect(hwnd, null_mut(), 0);
-                }
-                Hover::DebugBtn => {
-                    save_loader_debug_report(hwnd, app);
-                }
-                Hover::CheckBtn => {
-                    start_update_check(app, false);
-                    InvalidateRect(hwnd, null_mut(), 0);
-                }
-                Hover::ZipBtn => {
-                    if let Some(zip_path) = pick_update_zip(hwnd) {
-                        start_zip_install(app, zip_path);
-                        InvalidateRect(hwnd, null_mut(), 0);
+            app.pressed = zone;
+            if zone != Hover::None {
+                app.focus = Some(zone);
+            }
+            activate(hwnd, app, zone);
+            sync_anim_timer(hwnd, app);
+            0
+        }
+        WM_LBUTTONUP => {
+            app.pressed = Hover::None;
+            0
+        }
+        WM_KEYDOWN => {
+            let key = wp as u32;
+            let shift = GetKeyState(0x10) < 0;
+            match key {
+                0x09 => focus_step(app, if shift { -1 } else { 1 }), // Tab
+                0x0D | 0x20 => {
+                    if let Some(f) = app.focus {
+                        activate(hwnd, app, f);
+                    } else {
+                        app.focus = Some(Hover::InstallBtn);
                     }
                 }
-                Hover::UpdateBigBtn => {
-                    if let Some(rel) = app.update_ready.take() {
-                        let tag = rel.tag.clone();
-                        if ask_box(
-                            hwnd,
-                            &format!("Download and install bodySOR {tag} now? The loader will restart automatically."),
-                            true,
-                        ) {
-                            start_update_install(app, rel);
-                        } else {
-                            app.update_ready = Some(rel);
-                        }
-                        InvalidateRect(hwnd, null_mut(), 0);
-                    } else if app.update_manual_tag.is_some() {
-                        let url = update::page_url();
-                        if !url.is_empty() {
-                            open_url(&url);
-                        }
+                0x1B => {
+                    if app.lang_open {
+                        app.lang_open = false;
+                    } else {
+                        app.focus = None;
                     }
                 }
-                Hover::InstallBtn => {
-                    let chosen = match &app.install_dir {
-                        Some(d) => Some(d.clone()),
-                        None => pick_folder(hwnd),
-                    };
-                    if let Some(d) = chosen {
-                        start_install(app, d, false);
-                        InvalidateRect(hwnd, null_mut(), 0);
-                    }
-                }
-                Hover::BrowseBtn => {
-                    if let Some(d) = pick_folder(hwnd) {
-                        start_install(app, d, false);
-                        InvalidateRect(hwnd, null_mut(), 0);
-                    }
-                }
-                Hover::UninstallBtn => {
-                    if app.install_dir.is_some()
-                        && ask_box(hwnd, "Remove bodySOR from the installed game folder?", true)
-                    {
-                        start_uninstall(app);
-                        InvalidateRect(hwnd, null_mut(), 0);
-                    }
-                }
+                0x26 => scroll_by(app, -1.0),
+                0x28 => scroll_by(app, 1.0),
+                0x21 => scroll_by(app, -8.0),
+                0x22 => scroll_by(app, 8.0),
+                0x24 => app.changelog_target = 0.0,
+                0x23 => app.changelog_target = changelog_max_scroll(app),
                 _ => {}
             }
+            InvalidateRect(hwnd, null_mut(), 0);
+            sync_anim_timer(hwnd, app);
+            0
+        }
+        WM_DPICHANGED_MSG => {
+            let dpi = (wp & 0xFFFF) as u32;
+            app.scale = (dpi as f32 / 96.0).clamp(1.0, 2.0);
+            let suggested = lp as *const RECT;
+            if !suggested.is_null() {
+                let r = &*suggested;
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    r.left,
+                    r.top,
+                    px(app.scale, W),
+                    px(app.scale, H),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            } else {
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    px(app.scale, W),
+                    px(app.scale, H),
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            apply_round_region(hwnd, app.scale);
+            InvalidateRect(hwnd, null_mut(), 0);
             0
         }
         WM_PAINT => {
@@ -688,53 +1279,65 @@ fn in_rect(x: i32, y: i32, rx: i32, ry: i32, rw: i32, rh: i32) -> bool {
 
 fn hit_test(app: &App, x: i32, y: i32) -> Hover {
     if app.lang_open {
+        let top = drop_top();
         let dh = lang::COUNT as i32 * DROP_ROW + DROP_PAD * 2;
-        if in_rect(x, y, LANG_X, DROP_TOP, DROP_W, dh) {
-            let idx = ((y - DROP_TOP - DROP_PAD) / DROP_ROW).max(0) as usize;
+        if in_rect(x, y, link_x(0), top, DROP_W, dh) {
+            let idx = ((y - top - DROP_PAD) / DROP_ROW).max(0) as usize;
             if idx < lang::COUNT {
                 return Hover::Drop(idx);
             }
         }
     }
-    if in_rect(x, y, LANG_X, LANG_Y, LANG_W, LANG_H) {
+    if in_rect(x, y, MIN_X, WINBTN_Y, WINBTN_W, WINBTN_H) {
+        return Hover::MinBtn;
+    }
+    if in_rect(x, y, CLOSE_X, WINBTN_Y, WINBTN_W, WINBTN_H) {
+        return Hover::CloseBtn;
+    }
+    if in_rect(x, y, link_x(0), LINK_ROW1, LINK_W, LINK_H) {
         return Hover::Lang;
     }
-    if in_rect(x, y, DBG_X, DBG_Y, DBG_W, DBG_H) {
-        return Hover::DebugBtn;
-    }
-    if in_rect(x, y, CHECK_X, CHECK_Y, CHECK_W, CHECK_H) {
+    if in_rect(x, y, link_x(1), LINK_ROW1, LINK_W, LINK_H) {
         return Hover::CheckBtn;
     }
-    if in_rect(x, y, ZIP_X, ZIP_Y, ZIP_W, ZIP_H) {
+    if in_rect(x, y, link_x(2), LINK_ROW1, LINK_W, LINK_H) {
         return Hover::ZipBtn;
     }
-    if app.has_update_banner() {
-        let (ux, uy, uw, uh) = app.update_big_rect();
-        if in_rect(x, y, ux, uy, uw, uh) {
-            return Hover::UpdateBigBtn;
-        }
+    if in_rect(x, y, link_x(0), LINK_ROW2, LINK_W, LINK_H) {
+        return Hover::ReportsLink;
     }
-    let ((x1, y1, w1, h1), (x2, y2, w2, h2), (x3, y3, w3, h3)) = app.inst_btn_rects();
-    if in_rect(x, y, x1, y1, w1, h1) {
+    if in_rect(x, y, link_x(1), LINK_ROW2, LINK_W, LINK_H) {
+        return Hover::DataLink;
+    }
+    if in_rect(x, y, link_x(2), LINK_ROW2, LINK_W, LINK_H) {
+        return Hover::DebugBtn;
+    }
+    if app.has_update_banner() && in_rect(x, y, UPD_BTN_X, UPD_BTN_Y, UPD_BTN_W, UPD_BTN_H) {
+        return Hover::UpdateBigBtn;
+    }
+    if in_rect(x, y, PRI_X, PRI_Y, PRI_W, PRI_H) {
         return Hover::InstallBtn;
     }
-    if in_rect(x, y, x2, y2, w2, h2) {
+    if in_rect(x, y, BROWSE_X, SEC_Y, SEC_W, SEC_H) {
         return Hover::BrowseBtn;
     }
-    if app.install_dir.is_some() && in_rect(x, y, x3, y3, w3, h3) {
+    if app.install_dir.is_some() && in_rect(x, y, UNINST_X, SEC_Y, SEC_W, SEC_H) {
         return Hover::UninstallBtn;
+    }
+    if in_rect(x, y, RX, CL_Y, RW, CL_H) {
+        return Hover::Changelog;
     }
     Hover::None
 }
 
 // ---------------------------------------------------------------------
-// 32-bit BGRA DIB Canvas (smooth cyan glows, diagonal streaks, glass panels)
+// Canvas
 // ---------------------------------------------------------------------
 
 struct Canvas<'a> {
     w: i32,
     h: i32,
-    px: &'a mut [u8], // BGRA top-down
+    px: &'a mut [u8],
 }
 
 impl<'a> Canvas<'a> {
@@ -761,57 +1364,70 @@ impl<'a> Canvas<'a> {
         self.px[idx + 2] = (self.px[idx + 2] as f32 + r * a).min(255.0) as u8;
     }
 
-    fn fill_backdrop(&mut self) {
+    fn fill_backdrop(&mut self, s: f32) {
         let wf = self.w.max(1) as f32;
         let hf = self.h.max(1) as f32;
         for y in 0..self.h {
             let ny = y as f32 / hf;
             for x in 0..self.w {
                 let nx = x as f32 / wf;
-                // Base near-black obsidian gradient
-                let mut r = 5.0 + 3.0 * (1.0 - ny);
-                let mut g = 9.0 + 6.0 * (1.0 - ny);
-                let mut b = 14.0 + 9.0 * (1.0 - ny);
+                let mut r = 12.0 + 4.0 * (1.0 - ny);
+                let mut g = 10.0 + 2.0 * (1.0 - ny);
+                let mut b = 12.0 + 3.0 * (1.0 - ny);
 
-                // Soft cyan ambient bloom top-left & bottom-right
-                let d1 = ((nx - 0.14).powi(2) * 1.4 + (ny - 0.08).powi(2) * 2.2).sqrt();
-                let g1 = (1.0 - d1 * 1.8).max(0.0).powi(2);
-                r += 10.0 * g1;
-                g += 54.0 * g1;
-                b += 74.0 * g1;
+                // Soft red bloom, top-left and lower right.
+                let d1 = ((nx - 0.08).powi(2) * 1.2 + (ny - 0.02).powi(2) * 2.0).sqrt();
+                let g1 = (1.0 - d1 * 1.7).max(0.0).powi(2);
+                r += 46.0 * g1;
+                g += 6.0 * g1;
+                b += 10.0 * g1;
 
-                let d2 = ((nx - 0.90).powi(2) * 1.5 + (ny - 0.88).powi(2) * 2.0).sqrt();
-                let g2 = (1.0 - d2 * 1.9).max(0.0).powi(2);
-                r += 8.0 * g2;
-                g += 40.0 * g2;
-                b += 64.0 * g2;
+                let d2 = ((nx - 0.96).powi(2) * 1.6 + (ny - 0.98).powi(2) * 1.8).sqrt();
+                let g2 = (1.0 - d2 * 1.8).max(0.0).powi(2);
+                r += 36.0 * g2;
+                g += 4.0 * g2;
+                b += 8.0 * g2;
 
-                // Diagonal cyan light kept to the corners and edges, so the
-                // wordmark, version and cards stay clear.
-                let edge = |v: f32, a: f32, b: f32| -> f32 {
-                    if v < a { 1.0 } else if v > b { 0.0 } else { let t = (v - a) / (b - a); 1.0 - t * t * (3.0 - 2.0 * t) }
-                };
-                let left_band = edge(nx, 0.10, 0.24);
-                let right_band = 1.0 - edge(nx, 0.80, 0.94);
-                let top_band = edge(ny, 0.0, 0.16) * edge(nx, 0.0, 0.30);
-                let bot_band = (1.0 - edge(ny, 0.86, 1.0)) * (1.0 - edge(nx, 0.62, 0.80));
-                let corner = (left_band).max(right_band).max(top_band * 0.6).max(bot_band);
-                let diag1 = (nx * 0.62 + ny * 0.78 - 0.10).abs();
-                let s1 = (1.0 - diag1 * 18.0).max(0.0).powi(2);
-                let diag2 = (nx * 0.62 + ny * 0.78 - 1.02).abs();
-                let s2 = (1.0 - diag2 * 14.0).max(0.0).powi(2);
-                let streak = (s1 * 0.55 + s2 * 0.6) * corner;
-                r += 18.0 * streak;
-                g += 140.0 * streak;
-                b += 180.0 * streak;
-
-                // Soft curved light arc sweeping the top-left corner.
-                let arc = (((nx + 0.05).powi(2) + (ny + 0.10).powi(2)).sqrt() - 0.30).abs();
-                let a1 = (1.0 - arc * 26.0).max(0.0).powi(2) * edge(nx, 0.16, 0.34) * 0.0
-                    + (1.0 - arc * 26.0).max(0.0).powi(2) * (1.0 - edge(ny, 0.02, 0.22)) * left_band.max(top_band);
-                r += 20.0 * a1;
-                g += 120.0 * a1;
-                b += 160.0 * a1;
+                // Angled red streaks in the bottom-left and top-right corners.
+                let lx = x as f32 / s;
+                let ly = y as f32 / s;
+                let from_bottom = H as f32 - ly;
+                if lx < 280.0 && from_bottom < 210.0 {
+                    let v = from_bottom - lx * 0.95;
+                    let fade_x = (1.0 - lx / 260.0).clamp(0.0, 1.0);
+                    let fade_y = (1.0 - from_bottom / 210.0).clamp(0.0, 1.0);
+                    let bands: [(f32, f32, f32); 4] = [
+                        (-28.0, 36.0, 150.0),
+                        (48.0, 74.0, 100.0),
+                        (86.0, 100.0, 70.0),
+                        (112.0, 116.0, 60.0),
+                    ];
+                    for (a, bb, alpha) in bands {
+                        let cover = (v - a + 0.7).clamp(0.0, 1.0) * (bb - v + 0.7).clamp(0.0, 1.0);
+                        if cover > 0.0 {
+                            let k = cover * fade_x * fade_y;
+                            r += alpha * 0.85 * k;
+                            g += alpha * 0.06 * k;
+                            b += alpha * 0.12 * k;
+                        }
+                    }
+                }
+                let from_top = ly;
+                let from_right = W as f32 - lx;
+                if from_right < 240.0 && from_top < 180.0 {
+                    let v = from_top - from_right * 0.9;
+                    let fade = (1.0 - from_right / 230.0).clamp(0.0, 1.0) * (1.0 - from_top / 180.0).clamp(0.0, 1.0);
+                    let bands: [(f32, f32, f32); 3] = [(-20.0, 18.0, 90.0), (28.0, 46.0, 60.0), (56.0, 66.0, 40.0)];
+                    for (a, bb, alpha) in bands {
+                        let cover = (v - a + 0.7).clamp(0.0, 1.0) * (bb - v + 0.7).clamp(0.0, 1.0);
+                        if cover > 0.0 {
+                            let k = cover * fade;
+                            r += alpha * 0.8 * k;
+                            g += alpha * 0.05 * k;
+                            b += alpha * 0.1 * k;
+                        }
+                    }
+                }
 
                 let idx = ((y * self.w + x) * 4) as usize;
                 self.px[idx] = b.clamp(0.0, 255.0) as u8;
@@ -822,7 +1438,6 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Anti-aliased rounded rectangle with soft outer glow, glassy vertical fill, and crisp border.
     #[allow(clippy::too_many_arguments)]
     fn glow_round_rect(
         &mut self,
@@ -850,29 +1465,25 @@ impl<'a> Canvas<'a> {
         let cy = y + h * 0.5;
         let hx = w * 0.5 - r;
         let hy = h * 0.5 - r;
-
         for py in y0..=y1 {
             let fy = py as f32 + 0.5;
             let ty = ((fy - y) / h.max(1.0)).clamp(0.0, 1.0);
-            let fr = (fill_top[0] as f32 + (fill_bot[0] as f32 - fill_top[0] as f32) * ty) as u8;
-            let fg = (fill_top[1] as f32 + (fill_bot[1] as f32 - fill_top[1] as f32) * ty) as u8;
-            let fb = (fill_top[2] as f32 + (fill_bot[2] as f32 - fill_top[2] as f32) * ty) as u8;
+            let fr = fill_top[0] as f32 + (fill_bot[0] as f32 - fill_top[0] as f32) * ty;
+            let fg = fill_top[1] as f32 + (fill_bot[1] as f32 - fill_top[1] as f32) * ty;
+            let fb = fill_top[2] as f32 + (fill_bot[2] as f32 - fill_top[2] as f32) * ty;
             for px in x0..=x1 {
                 let fx = px as f32 + 0.5;
                 let dx = (fx - cx).abs() - hx;
                 let dy = (fy - cy).abs() - hy;
                 let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r;
-
                 if dist > 0.5 && glow_radius > 0.0 && dist < glow_radius {
                     let g = (1.0 - dist / glow_radius).powi(2) * glow_strength;
                     self.add_px(px, py, glow[0] as f32, glow[1] as f32, glow[2] as f32, g);
                 } else if dist <= 0.5 {
                     let cov = (0.5 - dist).clamp(0.0, 1.0);
-                    // Subtle glassy sheen inside
-                    self.blend_px(px, py, fr, fg, fb, cov * fill_alpha);
+                    self.blend_px(px, py, fr as u8, fg as u8, fb as u8, cov * fill_alpha);
                     if border_w > 0.0 && dist > -border_w - 0.5 {
-                        let bcov = (0.5 - dist).clamp(0.0, 1.0)
-                            * (dist + border_w + 0.5).clamp(0.0, 1.0);
+                        let bcov = (0.5 - dist).clamp(0.0, 1.0) * (dist + border_w + 0.5).clamp(0.0, 1.0);
                         self.blend_px(px, py, border[0], border[1], border[2], bcov);
                     }
                 }
@@ -880,7 +1491,7 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    fn disc_glow(&mut self, cx: f32, cy: f32, r: f32, col: [u8; 3], glow_r: f32) {
+    fn disc(&mut self, cx: f32, cy: f32, r: f32, col: [u8; 3], glow_r: f32, glow_a: f32) {
         let pad = (r + glow_r).ceil() as i32 + 1;
         let x0 = (cx as i32 - pad).max(0);
         let y0 = (cy as i32 - pad).max(0);
@@ -891,52 +1502,94 @@ impl<'a> Canvas<'a> {
                 let d = (px as f32 + 0.5 - cx).hypot(py as f32 + 0.5 - cy) - r;
                 if d <= 0.5 {
                     self.blend_px(px, py, col[0], col[1], col[2], (0.5 - d).clamp(0.0, 1.0));
-                } else if d < glow_r {
-                    let g = (1.0 - d / glow_r).powi(2) * 0.55;
+                } else if glow_r > 0.0 && d < glow_r {
+                    let g = (1.0 - d / glow_r).powi(2) * glow_a;
                     self.add_px(px, py, col[0] as f32, col[1] as f32, col[2] as f32, g);
                 }
             }
         }
     }
 
-    /// The real bodySOR visor emblem, from the menu's own logo masks.
-    fn draw_visor_emblem(&mut self, x: f32, y: f32, size: f32) {
-        const MARK: &[u8] = include_bytes!("logo_mark.alpha");
-        const GLINT: &[u8] = include_bytes!("logo_mark_glint.alpha");
-        let (mw, mh) = (128usize, 88usize);
-        let h = size;
-        let w = size * (mw as f32 / mh as f32);
-        // Soft glow behind the emblem.
-        self.disc_glow(x + w * 0.5, y + h * 0.5, h * 0.55, [24, 170, 220], h * 0.9);
-        let dw = w.ceil() as i32;
-        let dh = h.ceil() as i32;
-        for dy in 0..dh {
-            for dx in 0..dw {
-                let sx = ((dx as f32 + 0.5) / w * mw as f32) as usize;
-                let sy = ((dy as f32 + 0.5) / h * mh as f32) as usize;
-                if sx >= mw || sy >= mh { continue; }
-                let a = MARK[sy * mw + sx] as f32 / 255.0;
-                let g = GLINT[sy * mw + sx] as f32 / 255.0;
-                let px_x = x as i32 + dx;
-                let px_y = y as i32 + dy;
-                if a > 0.0 {
-                    let t = dx as f32 / dw.max(1) as f32;
-                    let r = (34.0 + (46.0 - 34.0) * t) as u8;
-                    let gg = (211.0 + (155.0 - 211.0) * t) as u8;
-                    let b = (238.0 + (255.0 - 238.0) * t) as u8;
-                    self.blend_px(px_x, px_y, r, gg, b, a);
-                }
-                if g > 0.0 {
-                    self.blend_px(px_x, px_y, 236, 250, 255, g);
-                }
-            }
+    fn hline_fade(&mut self, x: i32, y: i32, w: i32, col: [u8; 3], a: f32) {
+        for i in 0..w {
+            let t = i as f32 / w.max(1) as f32;
+            let k = (1.0 - (t - 0.5).abs() * 2.0).clamp(0.0, 1.0);
+            self.blend_px(x + i, y, col[0], col[1], col[2], a * (0.25 + 0.75 * k));
         }
     }
 }
 
-// ---------------------------------------------------------------------
-// Main paint pipeline (shared by live window AND --preview-dir PNG export)
-// ---------------------------------------------------------------------
+fn card(c: &mut Canvas, s: f32, x: i32, y: i32, w: i32, h: i32, hover: f32) {
+    c.glow_round_rect(
+        x as f32 * s,
+        y as f32 * s,
+        w as f32 * s,
+        h as f32 * s,
+        12.0 * s,
+        [20, 19, 22],
+        [13, 12, 15],
+        0.94,
+        lerp_rgb([58, 40, 44], [214, 48, 66], hover * 0.7),
+        1.1 * s,
+        [214, 34, 54],
+        8.0 * s,
+        0.10 + 0.18 * hover,
+    );
+}
+
+fn pill_secondary(c: &mut Canvas, s: f32, x: i32, y: i32, w: i32, h: i32, hover: f32, enabled: bool) {
+    let a = if enabled { 0.95 } else { 0.55 };
+    c.glow_round_rect(
+        x as f32 * s,
+        y as f32 * s,
+        w as f32 * s,
+        h as f32 * s,
+        (h as f32 * 0.5) * s,
+        lerp_rgb([32, 30, 34], [48, 28, 32], hover),
+        lerp_rgb([22, 21, 24], [34, 20, 24], hover),
+        a,
+        lerp_rgb([70, 52, 56], [232, 56, 74], hover),
+        1.1 * s,
+        [220, 36, 56],
+        7.0 * s,
+        0.28 * hover,
+    );
+}
+
+fn pill_primary(c: &mut Canvas, s: f32, x: i32, y: i32, w: i32, h: i32, hover: f32, pulse: f32, pressed: bool) {
+    let top = if pressed { [176, 24, 40] } else { lerp_rgb([232, 46, 66], [250, 78, 92], hover) };
+    let bot = if pressed { [132, 16, 30] } else { lerp_rgb([176, 24, 42], [206, 34, 54], hover) };
+    c.glow_round_rect(
+        x as f32 * s,
+        y as f32 * s,
+        w as f32 * s,
+        h as f32 * s,
+        (h as f32 * 0.5) * s,
+        top,
+        bot,
+        1.0,
+        [255, 120, 128],
+        1.0 * s,
+        [235, 36, 56],
+        (10.0 + 8.0 * pulse) * s,
+        0.28 + 0.32 * pulse + 0.12 * hover,
+    );
+}
+
+fn fade_of(app: &App, h: Hover) -> f32 {
+    fade_index(h).map(|i| app.fades[i]).unwrap_or(0.0)
+}
+
+fn pulse_amount(app: &App) -> f32 {
+    if app.preview_mode {
+        return app.preview_pulse;
+    }
+    if !matches!(phase(app), Phase::Ready | Phase::GameFound) {
+        return 0.0;
+    }
+    let t = app.anim_start.elapsed().as_secs_f32();
+    0.5 + 0.5 * (t * 2.2).sin()
+}
 
 unsafe fn paint_to_dib(
     ref_dc: HDC,
@@ -945,6 +1598,7 @@ unsafe fn paint_to_dib(
     s: f32,
     app: &App,
 ) -> Option<(HDC, gdi::HBITMAP, *mut u8)> {
+    load_fonts();
     let mem = CreateCompatibleDC(ref_dc);
     if mem.is_null() {
         return None;
@@ -952,11 +1606,10 @@ unsafe fn paint_to_dib(
     let mut bmi: gdi::BITMAPINFO = std::mem::zeroed();
     bmi.bmiHeader.biSize = std::mem::size_of::<gdi::BITMAPINFOHEADER>() as u32;
     bmi.bmiHeader.biWidth = w;
-    bmi.bmiHeader.biHeight = -h; // top-down BGRA
+    bmi.bmiHeader.biHeight = -h;
     bmi.bmiHeader.biPlanes = 1;
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = gdi::BI_RGB;
-
     let mut bits: *mut core::ffi::c_void = null_mut();
     let bmp = CreateDIBSection(mem, &bmi, gdi::DIB_RGB_COLORS, &mut bits, null_mut(), 0);
     if bmp.is_null() || bits.is_null() {
@@ -964,614 +1617,334 @@ unsafe fn paint_to_dib(
         return None;
     }
     let old_bmp = SelectObject(mem, bmp as HGDIOBJ);
-    let slice = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
+    SetBkMode(mem, TRANSPARENT as i32);
 
-    // 1. Software anti-aliased backdrop, diagonal light streaks, glassy panels & glows
     {
+        let slice = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
         let mut c = Canvas { w, h, px: slice };
-        c.fill_backdrop();
+        c.fill_backdrop(s);
 
-        // Top signature cyan beam
+        // Red neon edge just inside the rounded window.
+        let inset = 2.0 * s;
         c.glow_round_rect(
-            0.0,
-            0.0,
-            w as f32,
-            3.0 * s,
-            0.0,
-            [34, 211, 238],
-            [38, 148, 255],
-            1.0,
-            [34, 211, 238],
-            0.0,
-            [34, 211, 238],
-            10.0 * s,
-            0.35,
-        );
-
-        // Header language pill
-        let lf = app.fades[FADE_LANG];
-        c.glow_round_rect(
-            LANG_X as f32 * s,
-            LANG_Y as f32 * s,
-            LANG_W as f32 * s,
-            LANG_H as f32 * s,
-            (LANG_H as f32 * 0.5) * s,
-            [14, 23, 34],
-            [10, 17, 26],
-            0.92,
-            lerp_rgb([34, 62, 82], [34, 211, 238], lf),
-            1.2 * s,
-            [34, 211, 238],
-            6.0 * s,
-            0.22 * lf,
-        );
-
-
-
-        // Visor emblem beside wordmark
-        c.draw_visor_emblem(124.0 * s, 21.0 * s, 24.0 * s);
-
-        // Green live dot beside version/commit
-        c.disc_glow(296.0 * s, 57.5 * s, 3.2 * s, [44, 232, 152], 7.0 * s);
-
-        // Secondary header pills: Debug, Check for updates, Install zip
-        for &(bx, by, bw, bh, fi) in &[
-            (DBG_X, DBG_Y, DBG_W, DBG_H, FADE_DEBUG),
-            (CHECK_X, CHECK_Y, CHECK_W, CHECK_H, FADE_CHECK),
-            (ZIP_X, ZIP_Y, ZIP_W, ZIP_H, FADE_ZIP),
-        ] {
-            let f = app.fades[fi];
-            c.glow_round_rect(
-                bx as f32 * s,
-                by as f32 * s,
-                bw as f32 * s,
-                bh as f32 * s,
-                (bh as f32 * 0.5) * s,
-                [14, 24, 36],
-                [10, 18, 28],
-                0.92,
-                lerp_rgb([38, 70, 94], [34, 211, 238], f),
-                1.2 * s,
-                [34, 211, 238],
-                8.0 * s,
-                0.28 * f,
-            );
-        }
-
-        // Crisp header pill icons (drawn ON TOP of the pill backgrounds!)
-        {
-            let iy = (DBG_Y + DBG_H / 2) as f32 * s;
-            // Install Zip: cyan archive box with inner bar
-            let zx = (ZIP_X + 16) as f32 * s;
-            c.glow_round_rect(
-                zx - 5.5 * s, iy - 4.2 * s, 11.0 * s, 8.4 * s, 1.8 * s,
-                [26, 78, 108], [16, 48, 70], 0.95,
-                [130, 236, 255], 1.25 * s,
-                [34, 211, 238], 4.0 * s, 0.35,
-            );
-            c.glow_round_rect(
-                zx - 3.2 * s, iy - 1.0 * s, 6.4 * s, 2.0 * s, 0.9 * s,
-                [170, 244, 255], [130, 230, 255], 0.95,
-                [190, 248, 255], 0.0,
-                [34, 211, 238], 0.0, 0.0,
-            );
-            // Debug: bright cyan info disc with inner highlight dot
-            let dx = (DBG_X + 16) as f32 * s;
-            c.glow_round_rect(
-                dx - 5.0 * s, iy - 5.0 * s, 10.0 * s, 10.0 * s, 5.0 * s,
-                [22, 68, 92], [14, 42, 62], 0.95,
-                [120, 234, 255], 1.35 * s,
-                [34, 211, 238], 4.5 * s, 0.38,
-            );
-            c.disc_glow(dx, iy, 1.9 * s, [200, 248, 255], 3.0 * s);
-            // Check Updates: bright emerald-cyan sync ring with center dot
-            let ux = (CHECK_X + 17) as f32 * s;
-            c.glow_round_rect(
-                ux - 5.0 * s, iy - 5.0 * s, 10.0 * s, 10.0 * s, 5.0 * s,
-                [16, 54, 48], [10, 34, 34], 0.90,
-                [96, 244, 196], 1.45 * s,
-                [44, 232, 152], 4.5 * s, 0.40,
-            );
-            c.disc_glow(ux, iy, 1.7 * s, [170, 255, 224], 2.5 * s);
-        }
-
-        // Dynamic Update Card (ONLY when a newer release is available)
-        if app.has_update_banner() {
-            c.glow_round_rect(
-                PAD as f32 * s,
-                UPD_CARD_Y as f32 * s,
-                (W - PAD * 2) as f32 * s,
-                UPD_CARD_H as f32 * s,
-                14.0 * s,
-                [12, 30, 44],
-                [8, 18, 30],
-                0.94,
-                [34, 211, 238],
-                1.5 * s,
-                [34, 211, 238],
-                14.0 * s,
-                0.34,
-            );
-            let (ux, uy, uw, uh) = app.update_big_rect();
-            let uf = app.fades[FADE_UPDATE_BIG];
-            c.glow_round_rect(
-                ux as f32 * s,
-                uy as f32 * s,
-                uw as f32 * s,
-                uh as f32 * s,
-                (uh as f32 * 0.5) * s,
-                lerp_rgb([16, 118, 152], [32, 168, 206], uf),
-                lerp_rgb([12, 72, 116], [22, 112, 168], uf),
-                0.98,
-                [72, 232, 250],
-                1.8 * s,
-                [34, 211, 238],
-                16.0 * s,
-                0.48 + 0.16 * uf,
-            );
-        }
-
-        // Installation Card
-        let iy = app.inst_card_y();
-        c.glow_round_rect(
-            PAD as f32 * s,
-            iy as f32 * s,
-            (W - PAD * 2) as f32 * s,
-            INST_CARD_H as f32 * s,
+            inset,
+            inset,
+            w as f32 - inset * 2.0,
+            h as f32 - inset * 2.0,
             14.0 * s,
-            [11, 20, 31],
-            [8, 14, 22],
-            0.94,
-            [28, 124, 158],
-            1.3 * s,
-            [24, 180, 220],
-            11.0 * s,
-            0.22,
-        );
-        // Cyan accent bar beside INSTALLATION heading
-        c.glow_round_rect(
-            (PAD + 16) as f32 * s,
-            (iy + 17) as f32 * s,
-            3.5 * s,
-            16.0 * s,
-            2.0 * s,
-            [34, 211, 238],
-            [38, 148, 255],
-            1.0,
-            [34, 211, 238],
+            [0, 0, 0],
+            [0, 0, 0],
             0.0,
-            [34, 211, 238],
-            6.0 * s,
-            0.40,
+            [232, 48, 68],
+            1.4 * s,
+            [220, 30, 50],
+            7.0 * s,
+            0.55,
         );
-        // Status pill top-right inside Installation card
-        let pill_w = 188;
-        let pill_x = W - PAD - 16 - pill_w;
-        let pill_y = iy + 13;
-        let dot_col = if app.install_dir.is_some() && !app.outdated {
-            [44, 232, 152]
-        } else if app.outdated {
-            [34, 211, 238]
-        } else {
-            [116, 136, 158]
-        };
+
+        // Title bar
+        let tf = fade_of(app, Hover::MinBtn);
+        let cf = fade_of(app, Hover::CloseBtn);
+        pill_secondary(&mut c, s, MIN_X, WINBTN_Y, WINBTN_W, WINBTN_H, tf, true);
         c.glow_round_rect(
-            pill_x as f32 * s,
-            pill_y as f32 * s,
-            pill_w as f32 * s,
-            24.0 * s,
-            12.0 * s,
-            [14, 26, 38],
-            [10, 19, 29],
+            CLOSE_X as f32 * s,
+            WINBTN_Y as f32 * s,
+            WINBTN_W as f32 * s,
+            WINBTN_H as f32 * s,
+            (WINBTN_H as f32 * 0.5) * s,
+            lerp_rgb([32, 30, 34], [150, 28, 42], cf),
+            lerp_rgb([22, 21, 24], [110, 18, 30], cf),
             0.95,
-            lerp_rgb([34, 62, 82], dot_col, 0.45),
-            1.0 * s,
-            dot_col,
-            5.0 * s,
-            0.16,
-        );
-        c.disc_glow((pill_x + 14) as f32 * s, (pill_y + 12) as f32 * s, 3.3 * s, dot_col, 5.5 * s);
-
-        // Folder path inset box
-        c.glow_round_rect(
-            (PAD + 16) as f32 * s,
-            (iy + 46) as f32 * s,
-            (W - PAD * 2 - 32) as f32 * s,
-            34.0 * s,
-            9.0 * s,
-            [7, 13, 21],
-            [6, 11, 18],
-            0.96,
-            [24, 54, 74],
-            1.0 * s,
-            [34, 211, 238],
-            0.0,
-            0.0,
+            lerp_rgb([70, 52, 56], [255, 90, 100], cf),
+            1.1 * s,
+            [220, 36, 56],
+            7.0 * s,
+            0.3 * cf,
         );
 
-        // Installation action buttons
-        let ((x1, y1, w1, h1), (x2, y2, w2, h2), (x3, y3, w3, h3)) = app.inst_btn_rects();
-        let inf = app.fades[FADE_INSTALL];
-        // Large glowing primary action pill
-        c.glow_round_rect(
-            x1 as f32 * s,
-            y1 as f32 * s,
-            w1 as f32 * s,
-            h1 as f32 * s,
-            (h1 as f32 * 0.5) * s,
-            lerp_rgb([12, 88, 122], [22, 132, 174], inf),
-            lerp_rgb([8, 46, 78], [16, 82, 128], inf),
-            0.98,
-            [52, 224, 246],
-            1.7 * s,
-            [34, 211, 238],
-            16.0 * s,
-            0.42 + 0.18 * inf,
+        // Hero + cards
+        card(&mut c, s, LX, HERO_Y, LW, HERO_H, 0.0);
+        let pulse = pulse_amount(app);
+        pill_primary(
+            &mut c,
+            s,
+            PRI_X,
+            PRI_Y,
+            PRI_W,
+            PRI_H,
+            fade_of(app, Hover::InstallBtn),
+            pulse,
+            app.pressed == Hover::InstallBtn,
         );
-        // Change folder pill
-        let bf = if app.hover == Hover::BrowseBtn { 1.0 } else { 0.0 };
-        c.glow_round_rect(
-            x2 as f32 * s,
-            y2 as f32 * s,
-            w2 as f32 * s,
-            h2 as f32 * s,
-            (h2 as f32 * 0.5) * s,
-            [14, 24, 36],
-            [10, 17, 27],
-            0.94,
-            lerp_rgb([36, 68, 92], [34, 211, 238], bf),
-            1.2 * s,
-            [34, 211, 238],
-            8.0 * s,
-            0.25 * bf,
-        );
-        // Uninstall pill
-        let unf = if app.install_dir.is_some() { app.fades[FADE_UNINSTALL] } else { 0.0 };
-        c.glow_round_rect(
-            x3 as f32 * s,
-            y3 as f32 * s,
-            w3 as f32 * s,
-            h3 as f32 * s,
-            (h3 as f32 * 0.5) * s,
-            [14, 20, 30],
-            [10, 15, 24],
-            if app.install_dir.is_some() { 0.94 } else { 0.55 },
-            lerp_rgb([38, 52, 70], [248, 102, 118], unf),
-            1.2 * s,
-            [248, 102, 118],
-            8.0 * s,
-            0.26 * unf,
+        pill_secondary(&mut c, s, BROWSE_X, SEC_Y, SEC_W, SEC_H, fade_of(app, Hover::BrowseBtn), true);
+        pill_secondary(
+            &mut c,
+            s,
+            UNINST_X,
+            SEC_Y,
+            SEC_W,
+            SEC_H,
+            fade_of(app, Hover::UninstallBtn),
+            app.install_dir.is_some(),
         );
 
-        // Changelog Card
-        let cy = app.changelog_card_y();
-        let ch = app.changelog_card_h();
+        for i in 0..4 {
+            let col = i % 2;
+            let row = i / 2;
+            let x = LX + col * (CARD_W + CARD_GAP);
+            let y = CARDS_Y + row * (CARD_H + CARD_GAP);
+            card(&mut c, s, x, y, CARD_W, CARD_H, 0.0);
+        }
+
+        card(&mut c, s, LX, UPD_Y, LW, UPD_H, if app.has_update_banner() { 0.45 } else { 0.0 });
+        if app.has_update_banner() {
+            pill_primary(
+                &mut c,
+                s,
+                UPD_BTN_X,
+                UPD_BTN_Y,
+                UPD_BTN_W,
+                UPD_BTN_H,
+                fade_of(app, Hover::UpdateBigBtn),
+                0.15,
+                app.pressed == Hover::UpdateBigBtn,
+            );
+        }
+
+        // progress track
+        let track_x = LX + 16;
+        let track_y = UPD_Y + 58;
+        let track_w = if app.has_update_banner() { UPD_BTN_X - track_x - 12 } else { LW - 32 };
         c.glow_round_rect(
-            PAD as f32 * s,
-            cy as f32 * s,
-            (W - PAD * 2) as f32 * s,
-            ch as f32 * s,
-            14.0 * s,
-            [10, 18, 28],
-            [7, 13, 21],
-            0.94,
-            [24, 98, 132],
-            1.2 * s,
-            [24, 170, 210],
-            9.0 * s,
-            0.16,
-        );
-        c.glow_round_rect(
-            (PAD + 16) as f32 * s,
-            (cy + 17) as f32 * s,
-            3.5 * s,
-            16.0 * s,
-            2.0 * s,
-            [34, 211, 238],
-            [38, 148, 255],
-            1.0,
-            [34, 211, 238],
-            0.0,
-            [34, 211, 238],
+            track_x as f32 * s,
+            track_y as f32 * s,
+            track_w as f32 * s,
             6.0 * s,
-            0.35,
+            3.0 * s,
+            [36, 32, 36],
+            [28, 26, 30],
+            1.0,
+            [0, 0, 0],
+            0.0,
+            [0, 0, 0],
+            0.0,
+            0.0,
         );
+        let (fill, busy) = progress_fill(app);
+        if fill > 0.0 || busy {
+            let t = if app.preview_mode {
+                0.35
+            } else {
+                app.anim_start.elapsed().as_secs_f32()
+            };
+            let (fx, fw) = if busy {
+                let span = 0.34;
+                let pos = (t * 0.55).fract();
+                let start = pos * (1.0 + span) - span;
+                let a = start.clamp(0.0, 1.0);
+                let b = (start + span).clamp(0.0, 1.0);
+                (a, (b - a).max(0.02))
+            } else {
+                (0.0, fill)
+            };
+            c.glow_round_rect(
+                (track_x as f32 + fx * track_w as f32) * s,
+                track_y as f32 * s,
+                (fw * track_w as f32).max(4.0) * s,
+                6.0 * s,
+                3.0 * s,
+                [244, 70, 86],
+                [190, 28, 46],
+                1.0,
+                [0, 0, 0],
+                0.0,
+                [230, 40, 60],
+                5.0 * s,
+                0.45,
+            );
+        }
 
-        // Language dropdown popup backdrop if open
+        card(&mut c, s, LX, LINKS_Y, LW, LINKS_H, 0.0);
+        let links = [
+            (link_x(0), LINK_ROW1, Hover::Lang),
+            (link_x(1), LINK_ROW1, Hover::CheckBtn),
+            (link_x(2), LINK_ROW1, Hover::ZipBtn),
+            (link_x(0), LINK_ROW2, Hover::ReportsLink),
+            (link_x(1), LINK_ROW2, Hover::DataLink),
+            (link_x(2), LINK_ROW2, Hover::DebugBtn),
+        ];
+        for (x, y, hv) in links {
+            pill_secondary(&mut c, s, x, y, LINK_W, LINK_H, fade_of(app, hv), true);
+        }
+
+        card(&mut c, s, RX, CL_Y, RW, CL_H, 0.0);
+
+        // status dot
+        let (_, dot) = phase_text(app);
+        c.disc(px(s, LX + 28) as f32, px(s, HERO_Y + 104) as f32, 4.2 * s, dot, 8.0 * s, 0.7);
+
         if app.lang_open {
+            let top = drop_top();
             let dh = lang::COUNT as i32 * DROP_ROW + DROP_PAD * 2;
             c.glow_round_rect(
-                LANG_X as f32 * s,
-                DROP_TOP as f32 * s,
+                link_x(0) as f32 * s,
+                top as f32 * s,
                 DROP_W as f32 * s,
                 dh as f32 * s,
                 10.0 * s,
-                [14, 24, 36],
-                [10, 18, 28],
+                [26, 24, 28],
+                [16, 15, 18],
                 0.98,
-                [34, 211, 238],
+                [214, 48, 66],
                 1.2 * s,
-                [34, 211, 238],
+                [220, 36, 56],
                 10.0 * s,
-                0.28,
+                0.35,
             );
         }
+
+        // focus ring
+        if let Some(f) = app.focus {
+            if let Some((x, y, fw, fh, rad)) = focus_rect(app, f) {
+                c.glow_round_rect(
+                    (x - 3) as f32 * s,
+                    (y - 3) as f32 * s,
+                    (fw + 6) as f32 * s,
+                    (fh + 6) as f32 * s,
+                    rad * s,
+                    [0, 0, 0],
+                    [0, 0, 0],
+                    0.0,
+                    [255, 150, 156],
+                    1.6 * s,
+                    [255, 70, 84],
+                    6.0 * s,
+                    0.45,
+                );
+            }
+        }
+
+        draw_changelog_bar(&mut c, s, app);
     }
 
-    // 2. Crisp ClearType GDI typography & flag icons on top of the DIB
-    let font = GetStockObject(DEFAULT_GUI_FONT) as HGDIOBJ;
-    let old_font = SelectObject(mem, font);
-    SetBkMode(mem, TRANSPARENT as i32);
+    draw_texts(mem, s, app);
+    SelectObject(mem, old_bmp);
+    Some((mem, bmp, bits as *mut u8))
+}
 
-    // Header: Language pill
-    draw_flag(mem, s, LANG_X + 12, LANG_Y + 9, lang::current());
-    let lang_code = match lang::current() {
-        Lang::En => "EN",
-        Lang::Fr => "FR",
-        Lang::Es => "ES",
-        Lang::Tr => "TR",
-        Lang::Zh => "简",
-        Lang::ZhHant => "繁",
-        Lang::De => "DE",
-        Lang::Pt => "PT",
-        Lang::Ru => "RU",
-        Lang::Ar => "AR",
-    };
-    put(mem, s, LANG_X + 36, LANG_Y + 7, lang_code, 13, SEMI, 1, Align::Left, WHITE);
-    put(mem, s, LANG_X + LANG_W - 12, LANG_Y + 8, "v", 11, 400, 0, Align::Right, SOFT);
-
-    // Header: Two-tone "vise" + cyan "SOR" wordmark + version • commit
-    let wm_x = px(s, 170);
-    let wm_sz = px(s, 30);
-    let wm_tr = px(s, 2);
-    let wl = measure(mem, "vise", wm_sz, BOLD, wm_tr);
-    put_px(mem, wm_x, px(s, 15), "vise", wm_sz, BOLD, wm_tr, Align::Left, WHITE);
-    put_px(mem, wm_x + wl + px(s, 1), px(s, 15), "SOR", wm_sz, BOLD, wm_tr, Align::Left, CYAN);
-    let ver_line = format!("{}  •  {}", update::VERSION, update::BUILD_ID);
-    put(mem, s, 170, 50, &ver_line, 12, SEMI, 1, Align::Left, MUTED);
-
-    // Header: Secondary controls
-    put(mem, s, DBG_X + DBG_W / 2 + 7, DBG_Y + 8, "DEBUG", 11, BOLD, 1, Align::Center, SOFT);
-    let check_lbl = if app.update_rx.is_some() {
-        "CHECKING…"
-    } else if app.update_checked_ok && !app.has_update_banner() {
-        "UP TO DATE"
-    } else {
-        "CHECK UPDATES"
-    };
-    put(
-        mem,
-        s,
-        CHECK_X + CHECK_W / 2 + 9,
-        CHECK_Y + 8,
-        check_lbl,
-        10,
-        BOLD,
-        1,
-        Align::Center,
-        if app.update_checked_ok && !app.has_update_banner() { GREEN } else { SOFT },
-    );
-    put(mem, s, ZIP_X + ZIP_W / 2 + 7, ZIP_Y + 8, "INSTALL ZIP", 10, SEMI, 1, Align::Center, SOFT);
-
-    // Dynamic Update Card text (ONLY when an update is available)
+fn progress_fill(app: &App) -> (f32, bool) {
+    if app.update_downloading || app.install_busy {
+        return (0.0, true);
+    }
     if app.has_update_banner() {
-        let tag = app
-            .update_ready
-            .as_ref()
-            .map(|r| r.tag.as_str())
-            .or(app.update_manual_tag.as_deref())
-            .or(app.preview_update_tag.as_deref())
-            .unwrap_or("new");
-        put(
-            mem,
-            s,
-            PAD + 18,
-            UPD_CARD_Y + 13,
-            &format!("UPDATE AVAILABLE  •  {tag}"),
-            13,
-            BOLD,
-            1,
-            Align::Left,
-            CYAN,
-        );
-        let note_lines = update_preview_lines(app);
-        for (i, line) in note_lines.iter().take(3).enumerate() {
-            put(
-                mem,
-                s,
-                PAD + 18,
-                UPD_CARD_Y + 35 + i as i32 * 17,
-                &shorten(line, 66),
-                12,
-                400,
-                0,
-                Align::Left,
-                SOFT,
-            );
-        }
-        let (ux, uy, uw, uh) = app.update_big_rect();
-        let u_lbl = if app.update_ready.is_some() || app.preview_update_tag.is_some() {
-            format!("Update to {}", tag)
-        } else {
-            format!("Open {}", tag)
-        };
-        put(mem, s, ux + uw / 2, uy + (uh - 14) / 2, &u_lbl, 13, BOLD, 1, Align::Center, WHITE);
+        return (0.0, false);
     }
+    if app.update_checked_ok {
+        return (1.0, false);
+    }
+    (0.0, false)
+}
 
-    // Installation Card text
-    let iy = app.inst_card_y();
-    put(mem, s, PAD + 28, iy + 16, "INSTALLATION", 14, BOLD, 2, Align::Left, WHITE);
-    let pill_w = 188;
-    let pill_x = W - PAD - 16 - pill_w;
-    let (status_badge, badge_col) = if app.install_dir.is_some() && !app.outdated {
-        ("INSTALLED • UP TO DATE", GREEN)
-    } else if app.outdated {
-        ("DLL UPDATE READY", CYAN)
-    } else {
-        ("NOT INSTALLED", MUTED)
-    };
-    put(mem, s, pill_x + 26, iy + 19, status_badge, 10, BOLD, 1, Align::Left, badge_col);
+fn focus_rect(app: &App, f: Hover) -> Option<(i32, i32, i32, i32, f32)> {
+    Some(match f {
+        Hover::InstallBtn => (PRI_X, PRI_Y, PRI_W, PRI_H, PRI_H as f32 * 0.5),
+        Hover::BrowseBtn => (BROWSE_X, SEC_Y, SEC_W, SEC_H, SEC_H as f32 * 0.5),
+        Hover::UninstallBtn => (UNINST_X, SEC_Y, SEC_W, SEC_H, SEC_H as f32 * 0.5),
+        Hover::UpdateBigBtn if app.has_update_banner() => (UPD_BTN_X, UPD_BTN_Y, UPD_BTN_W, UPD_BTN_H, UPD_BTN_H as f32 * 0.5),
+        Hover::Lang => (link_x(0), LINK_ROW1, LINK_W, LINK_H, LINK_H as f32 * 0.5),
+        Hover::CheckBtn => (link_x(1), LINK_ROW1, LINK_W, LINK_H, LINK_H as f32 * 0.5),
+        Hover::ZipBtn => (link_x(2), LINK_ROW1, LINK_W, LINK_H, LINK_H as f32 * 0.5),
+        Hover::ReportsLink => (link_x(0), LINK_ROW2, LINK_W, LINK_H, LINK_H as f32 * 0.5),
+        Hover::DataLink => (link_x(1), LINK_ROW2, LINK_W, LINK_H, LINK_H as f32 * 0.5),
+        Hover::DebugBtn => (link_x(2), LINK_ROW2, LINK_W, LINK_H, LINK_H as f32 * 0.5),
+        Hover::MinBtn => (MIN_X, WINBTN_Y, WINBTN_W, WINBTN_H, WINBTN_H as f32 * 0.5),
+        Hover::CloseBtn => (CLOSE_X, WINBTN_Y, WINBTN_W, WINBTN_H, WINBTN_H as f32 * 0.5),
+        _ => return None,
+    })
+}
 
-    // Folder path inside inset box
-    let folder_text = match &app.install_dir {
-        Some(d) => format!("Folder:  {}", shorten(&d.display().to_string(), 62)),
-        None => "Folder:  Not selected yet — click Install to choose your game folder".into(),
-    };
-    put(
-        mem,
-        s,
-        PAD + 28,
-        iy + 55,
-        &folder_text,
-        12,
-        400,
-        0,
-        Align::Left,
-        if app.install_dir.is_some() { WHITE } else { MUTED },
-    );
+fn draw_changelog_bar(c: &mut Canvas, s: f32, app: &App) {
+    let lines = changelog_lines(app);
+    let view = changelog_view_h();
+    let content: f32 = lines.iter().map(|l| l.2 as f32).sum();
+    if content <= view as f32 + 1.0 {
+        return;
+    }
+    let track_h = view as f32;
+    let thumb_h = (track_h * view as f32 / content).max(28.0);
+    let max = (content - view as f32).max(1.0);
+    let t = (app.changelog_scroll / max).clamp(0.0, 1.0);
+    let y = CL_Y as f32 + 44.0 + t * (track_h - thumb_h);
+    let x = (RX + RW - 12) as f32;
+    c.glow_round_rect(x * s, (CL_Y + 44) as f32 * s, 3.0 * s, track_h * s, 1.5 * s, [40, 36, 40], [32, 30, 34], 0.8, [0, 0, 0], 0.0, [0, 0, 0], 0.0, 0.0);
+    c.glow_round_rect(x * s, y * s, 3.0 * s, thumb_h * s, 1.5 * s, [220, 52, 70], [170, 30, 46], 0.95, [0, 0, 0], 0.0, [220, 40, 58], 4.0 * s, 0.3);
+}
 
-    // Installation buttons text
-    let ((x1, y1, w1, h1), (x2, y2, w2, h2), (x3, y3, w3, h3)) = app.inst_btn_rects();
-    let primary_lbl = if app.install_busy {
-        "WORKING…"
-    } else if app.outdated {
-        "UPDATE TRAINER"
-    } else if app.install_dir.is_some() {
-        "REINSTALL"
-    } else {
-        "INSTALL"
-    };
-    put(mem, s, x1 + w1 / 2, y1 + (h1 - 15) / 2, primary_lbl, 14, BOLD, 2, Align::Center, WHITE);
-    let browse_lbl = if app.install_dir.is_some() { "CHANGE FOLDER" } else { "BROWSE FOLDER" };
-    put(mem, s, x2 + w2 / 2, y2 + (h2 - 12) / 2, browse_lbl, 11, BOLD, 1, Align::Center, SOFT);
-    put(
-        mem,
-        s,
-        x3 + w3 / 2,
-        y3 + (h3 - 12) / 2,
-        "UNINSTALL",
-        11,
-        BOLD,
-        1,
-        Align::Center,
-        if app.install_dir.is_some() { SOFT } else { MUTED },
-    );
+fn changelog_view_h() -> i32 {
+    CL_H - 56
+}
 
-    // Status line inside bottom of Installation card
-    let tone_col = match app.install_tone {
-        Tone::Ok => GREEN,
-        Tone::Err => RED,
-        Tone::Neutral => SOFT,
-    };
-    put(
-        mem,
-        s,
-        PAD + 18,
-        iy + 148,
-        &shorten(&app.install_status, 86),
-        12,
-        400,
-        0,
-        Align::Left,
-        tone_col,
-    );
+fn wrap_words(text: &str, max_chars: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        if line.is_empty() {
+            line.push_str(word);
+        } else if line.chars().count() + 1 + word.chars().count() <= max_chars {
+            line.push(' ');
+            line.push_str(word);
+        } else {
+            out.push(std::mem::take(&mut line));
+            line.push_str(word);
+        }
+    }
+    if !line.is_empty() {
+        out.push(line);
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
 
-    // Changelog Card text
-    let cy = app.changelog_card_y();
-    let ch = app.changelog_card_h();
-    put(mem, s, PAD + 28, cy + 16, "CHANGELOG", 14, BOLD, 2, Align::Left, WHITE);
-    put(
-        mem,
-        s,
-        W - PAD - 18,
-        cy + 18,
-        "In-game open key: F8 (RB + A)  •  Scroll for older",
-        11,
-        400,
-        0,
-        Align::Right,
-        MUTED,
-    );
-
+/// (kind, text, height)
+fn changelog_lines(app: &App) -> Vec<(LineKind, String, i32)> {
     let entries = all_changelog_entries(app);
-    let lines = changelog::display_lines(&entries);
-    let list_top = cy + 44;
-    let list_bot = cy + ch - 12;
-    let row_h = 18;
-    let shown = ((list_bot - list_top) / row_h).max(1) as usize;
-    let max_scroll = lines.len().saturating_sub(shown);
-    let scroll = app.changelog_scroll.min(max_scroll);
-    let end = (scroll + shown).min(lines.len());
-
-    for (vi, li) in (scroll..end).enumerate() {
-        let y = list_top + vi as i32 * row_h;
-        let (kind, text) = &lines[li];
-        match kind {
-            LineKind::Blank => {}
-            LineKind::Version => {
-                put(mem, s, PAD + 18, y, text, 14, BOLD, 1, Align::Left, WHITE);
+    let mut lines = Vec::new();
+    for (i, e) in entries.iter().enumerate() {
+        if i > 0 {
+            lines.push((LineKind::Blank, String::new(), 8));
+        }
+        let title = if e.date.is_empty() {
+            e.tag.clone()
+        } else {
+            format!("{}   ·   {}", e.tag, e.date)
+        };
+        lines.push((LineKind::Version, title, 24));
+        for (name, items) in [
+            ("Added", &e.sections.added),
+            ("Changed", &e.sections.changed),
+            ("Fixed", &e.sections.fixed),
+            ("Removed", &e.sections.removed),
+        ] {
+            if items.is_empty() {
+                continue;
             }
-            LineKind::Section => {
-                let scol = match text.as_str() {
-                    "Added" => CYAN,
-                    "Changed" => BLUE,
-                    "Fixed" => GREEN,
-                    "Removed" => RED,
-                    _ => AMBER,
-                };
-                put(mem, s, PAD + 22, y + 1, text, 12, BOLD, 1, Align::Left, scol);
-            }
-            LineKind::Item => {
-                if let Some(cont) = text.strip_prefix("  ") {
-                    put(mem, s, PAD + 36, y + 1, cont, 12, 400, 0, Align::Left, SOFT);
-                } else {
-                    let bullet = format!("•  {}", text);
-                    put(mem, s, PAD + 26, y + 1, &bullet, 12, 400, 0, Align::Left, SOFT);
+            lines.push((LineKind::Section, name.to_string(), 20));
+            for it in items {
+                for (wi, part) in wrap_words(it, 52).into_iter().enumerate() {
+                    let text = if wi == 0 { format!("•  {part}") } else { format!("    {part}") };
+                    lines.push((LineKind::Item, text, CL_ROW));
                 }
             }
         }
     }
+    lines
+}
 
-    // Scrollbar thumb inside Changelog card
-    if lines.len() > shown {
-        let track_h = (list_bot - list_top - 4).max(20);
-        let thumb_h = ((track_h as f32 * shown as f32 / lines.len() as f32) as i32).max(24);
-        let top = list_top
-            + ((track_h - thumb_h) as f32 * scroll as f32 / max_scroll.max(1) as f32) as i32;
-        let thumb = RECT {
-            left: px(s, W - PAD - 10),
-            top: px(s, top),
-            right: px(s, W - PAD - 6),
-            bottom: px(s, top + thumb_h),
-        };
-        let br = CreateSolidBrush(CYAN);
-        FillRect(mem, &thumb, br);
-        DeleteObject(br as HGDIOBJ);
-    }
-
-    // Language dropdown text
-    if app.lang_open {
-        for i in 0..lang::COUNT { let l = lang::at(i);
-            let ry = DROP_TOP + DROP_PAD + i as i32 * DROP_ROW;
-            if app.hover == Hover::Drop(i) || l == lang::current() {
-                let r = RECT {
-                    left: px(s, LANG_X + 4),
-                    top: px(s, ry),
-                    right: px(s, LANG_X + DROP_W - 4),
-                    bottom: px(s, ry + DROP_ROW),
-                };
-                let br = CreateSolidBrush(rgb(20, 44, 62));
-                FillRect(mem, &r, br);
-                DeleteObject(br as HGDIOBJ);
-            }
-            draw_flag(mem, s, LANG_X + 12, ry + 10, l);
-            put(mem, s, LANG_X + 38, ry + 8, lang::NAMES[i], 12, SEMI, 0, Align::Left, WHITE);
-        }
-    }
-
-    SelectObject(mem, old_font);
-    let _ = old_bmp;
-    Some((mem, bmp, bits as *mut u8))
+fn changelog_max_scroll(app: &App) -> f32 {
+    let content: i32 = changelog_lines(app).iter().map(|l| l.2).sum();
+    (content - changelog_view_h()).max(0) as f32
 }
 
 fn all_changelog_entries(app: &App) -> Vec<Entry> {
@@ -1583,37 +1956,6 @@ fn all_changelog_entries(app: &App) -> Vec<Entry> {
     entries
 }
 
-fn changelog_visible_rows(app: &App) -> usize {
-    let ch = app.changelog_card_h();
-    (((ch - 56) / 18).max(1)) as usize
-}
-
-fn update_preview_lines(app: &App) -> Vec<String> {
-    if !app.preview_update_notes.is_empty() {
-        return app.preview_update_notes.clone();
-    }
-    if let Some(rel) = &app.update_ready {
-        let mut out = Vec::new();
-        for line in rel.notes.lines() {
-            let t = line.trim();
-            if t.is_empty() || t.starts_with('#') {
-                continue;
-            }
-            let clean = t.trim_start_matches("- ").trim();
-            if !clean.is_empty() {
-                out.push(format!("• {clean}"));
-            }
-            if out.len() >= 3 {
-                break;
-            }
-        }
-        if !out.is_empty() {
-            return out;
-        }
-    }
-    vec!["• Click Update to download, verify SHA-256, and refresh your trainer automatically.".into()]
-}
-
 fn lerp_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
     let t = t.clamp(0.0, 1.0);
     [
@@ -1622,124 +1964,6 @@ fn lerp_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
         (a[2] as f32 + (b[2] as f32 - a[2] as f32) * t).round() as u8,
     ]
 }
-
-// ---------------------------------------------------------------------
-// Authentic PNG preview exporter (--preview-dir <dir>)
-// ---------------------------------------------------------------------
-
-pub fn render_previews(out_dir: &std::path::Path) -> Result<(), String> {
-    std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
-    let scale = 1.25f32;
-    let w = px(scale, W);
-    let h = px(scale, H);
-
-    // 1. Up-to-date state
-    let app_ok = App {
-        hwnd: null_mut(),
-        scale,
-        lang_open: false,
-        hover: Hover::None,
-        tracking: false,
-        fades: [0.0; FADE_COUNT],
-        install_dir: Some(std::path::PathBuf::from(r"C:\Games\vodka-continued")),
-        outdated: false,
-        install_busy: false,
-        install_status: format!(
-            "Installed trainer automatically updated to {} — press F8 in game.",
-            update::VERSION
-        ),
-        install_tone: Tone::Ok,
-        install_rx: None,
-        update_rx: None,
-        update_ready: None,
-        update_manual_tag: None,
-        update_checked_ok: true,
-        update_status_short: "Up to date".into(),
-        online_changelog: None,
-        changelog_scroll: 0,
-        preview_update_tag: None,
-        preview_update_notes: Vec::new(),
-    };
-    render_one_preview(&app_ok, w, h, &out_dir.join("loader_up_to_date.png"))?;
-
-    // 2. Update available state (showing prominent "UPDATE TO v0.04" + notes on same page)
-    let mut app_upd = app_ok;
-    app_upd.update_checked_ok = false;
-    app_upd.preview_update_tag = Some("v0.04".into());
-    app_upd.preview_update_notes = vec![
-        "• Faster startup and refreshed vehicle handling options.".into(),
-        "• Improved controller navigation inside nested submenus.".into(),
-        "• Installed trainer DLL refreshes automatically after restart.".into(),
-    ];
-    app_upd.online_changelog = changelog::parse(
-        "## v0.04 (available)
-### Added
-- Faster startup and refreshed vehicle handling options.
-- Improved controller navigation inside nested submenus.
-",
-    )
-    .into_iter()
-    .next();
-    render_one_preview(&app_upd, w, h, &out_dir.join("loader_update_available.png"))?;
-    Ok(())
-}
-
-fn render_one_preview(app: &App, w: i32, h: i32, path: &std::path::Path) -> Result<(), String> {
-    unsafe {
-        let screen = gdi::GetDC(null_mut());
-        let (mem, bmp, bits) =
-            paint_to_dib(screen, w, h, app.scale, app).ok_or("CreateDIBSection failed")?;
-        let raw = std::slice::from_raw_parts(bits, (w * h * 4) as usize);
-        let mut rgba = vec![0u8; (w * h * 4) as usize];
-        for (src, dst) in raw.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
-            dst[0] = src[2];
-            dst[1] = src[1];
-            dst[2] = src[0];
-            dst[3] = 255;
-        }
-        DeleteObject(bmp as HGDIOBJ);
-        DeleteDC(mem);
-        gdi::ReleaseDC(null_mut(), screen);
-        write_png(path, w as u32, h as u32, &rgba)
-    }
-}
-
-fn write_png(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), String> {
-    let mut raw = Vec::with_capacity((w as usize * 4 + 1) * h as usize);
-    for y in 0..h as usize {
-        raw.push(0);
-        raw.extend_from_slice(&rgba[y * w as usize * 4..(y + 1) * w as usize * 4]);
-    }
-    let idat = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6);
-    let mut out = Vec::with_capacity(idat.len() + 128);
-    out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&w.to_be_bytes());
-    ihdr.extend_from_slice(&h.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
-    push_png_chunk(&mut out, b"IHDR", &ihdr);
-    push_png_chunk(&mut out, b"IDAT", &idat);
-    push_png_chunk(&mut out, b"IEND", &[]);
-    std::fs::write(path, out).map_err(|e| e.to_string())
-}
-
-fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(kind);
-    out.extend_from_slice(data);
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in kind.iter().chain(data.iter()) {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
-        }
-    }
-    out.extend_from_slice(&(!crc).to_be_bytes());
-}
-
-// ---------------------------------------------------------------------
-// GDI typography, flags, dialogs, debug report
-// ---------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq)]
 enum Align {
@@ -1750,7 +1974,7 @@ enum Align {
 
 unsafe fn make_font(size: i32, weight: i32) -> HGDIOBJ {
     CreateFontW(
-        size,
+        -size,
         0,
         0,
         0,
@@ -1761,9 +1985,9 @@ unsafe fn make_font(size: i32, weight: i32) -> HGDIOBJ {
         DEFAULT_CHARSET as u32,
         0,
         0,
-        5, // CLEARTYPE_QUALITY
+        5,
         0,
-        wide("Segoe UI").as_ptr(),
+        wide("Inter").as_ptr(),
     ) as HGDIOBJ
 }
 
@@ -1771,49 +1995,30 @@ fn is_arabic(value: &str) -> bool {
     value.chars().any(|c| ('\u{600}'..='\u{6ff}').contains(&c))
 }
 
-fn tracking(value: &str, track: i32) -> i32 {
-    if is_arabic(value) { 0 } else { track }
-}
-
-unsafe fn measure(dc: HDC, value: &str, size: i32, weight: i32, track: i32) -> i32 {
+unsafe fn measure(dc: HDC, value: &str, size: i32, weight: i32) -> i32 {
     let font = make_font(size, weight);
     let old = SelectObject(dc, font);
-    let track = tracking(value, track);
-    gdi::SetTextCharacterExtra(dc, track);
     let w = wide(value);
     let len = if w.last() == Some(&0) { w.len() - 1 } else { w.len() };
     let mut extent: windows_sys::Win32::Foundation::SIZE = std::mem::zeroed();
     gdi::GetTextExtentPoint32W(dc, w.as_ptr(), len as i32, &mut extent);
-    gdi::SetTextCharacterExtra(dc, 0);
     SelectObject(dc, old);
     DeleteObject(font);
     extent.cx
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe fn put_px(
-    dc: HDC,
-    x: i32,
-    y: i32,
-    value: &str,
-    size: i32,
-    weight: i32,
-    track: i32,
-    align: Align,
-    color: COLORREF,
-) {
+unsafe fn put_px(dc: HDC, x: i32, y: i32, value: &str, size: i32, weight: i32, align: Align, color: COLORREF) {
     let font = make_font(size, weight);
     let old = SelectObject(dc, font);
-    let track = tracking(value, track);
-    gdi::SetTextCharacterExtra(dc, track);
     let w = wide(value);
     let len = if w.last() == Some(&0) { w.len() - 1 } else { w.len() };
     let mut extent: windows_sys::Win32::Foundation::SIZE = std::mem::zeroed();
     gdi::GetTextExtentPoint32W(dc, w.as_ptr(), len as i32, &mut extent);
     let left = match align {
         Align::Left => x,
-        Align::Center => x - (extent.cx - track) / 2,
-        Align::Right => x - (extent.cx - track),
+        Align::Center => x - extent.cx / 2,
+        Align::Right => x - extent.cx,
     };
     SetTextColor(dc, color);
     if is_arabic(value) {
@@ -1823,83 +2028,225 @@ unsafe fn put_px(
     if is_arabic(value) {
         gdi::SetTextAlign(dc, 0);
     }
-    gdi::SetTextCharacterExtra(dc, 0);
     SelectObject(dc, old);
     DeleteObject(font);
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe fn put(
-    dc: HDC,
-    s: f32,
-    x: i32,
-    y: i32,
-    value: &str,
-    size: i32,
-    weight: i32,
-    track: i32,
-    align: Align,
-    color: COLORREF,
-) {
-    put_px(dc, px(s, x), px(s, y), value, px(s, size), weight, px(s, track), align, color);
+unsafe fn put(dc: HDC, s: f32, x: i32, y: i32, value: &str, size: i32, weight: i32, align: Align, color: COLORREF) {
+    put_px(dc, px(s, x), px(s, y), value, px(s, size).max(8), weight, align, color);
 }
 
-unsafe fn fill_rect_col(dc: HDC, r: &RECT, col: COLORREF) {
-    let br = CreateSolidBrush(col);
-    FillRect(dc, r, br);
-    DeleteObject(br as HGDIOBJ);
+unsafe fn wordmark(dc: HDC, s: f32, x: i32, y: i32, size: i32) {
+    put(dc, s, x, y, "body", size, SEMI, Align::Left, WHITE);
+    let bw = measure(dc, "body", px(s, size).max(8), SEMI);
+    put_px(dc, px(s, x) + bw, px(s, y), "SOR", px(s, size).max(8), SEMI, Align::Left, RED_BRIGHT);
 }
 
-unsafe fn draw_flag(dc: HDC, s: f32, x: i32, y: i32, lang: Lang) {
-    let w = px(s, 18);
-    let h = px(s, 12);
-    let lx = px(s, x);
-    let ly = px(s, y);
-    let base = RECT { left: lx, top: ly, right: lx + w, bottom: ly + h };
-    match lang {
-        Lang::En => {
-            fill_rect_col(dc, &base, rgb(1, 33, 105));
-            fill_rect_col(dc, &RECT { left: lx + w / 2 - px(s, 2), top: ly, right: lx + w / 2 + px(s, 2), bottom: ly + h }, rgb(255, 255, 255));
-            fill_rect_col(dc, &RECT { left: lx, top: ly + h / 2 - px(s, 2), right: lx + w, bottom: ly + h / 2 + px(s, 2) }, rgb(255, 255, 255));
-            fill_rect_col(dc, &RECT { left: lx + w / 2 - 1, top: ly, right: lx + w / 2 + 1, bottom: ly + h }, rgb(200, 16, 46));
-            fill_rect_col(dc, &RECT { left: lx, top: ly + h / 2 - 1, right: lx + w, bottom: ly + h / 2 + 1 }, rgb(200, 16, 46));
-        }
-        Lang::Fr => {
-            for (i, c) in [rgb(0, 85, 164), rgb(255, 255, 255), rgb(239, 65, 53)].iter().enumerate() {
-                fill_rect_col(dc, &RECT { left: lx + w * i as i32 / 3, top: ly, right: lx + w * (i as i32 + 1) / 3, bottom: ly + h }, *c);
-            }
-        }
-        Lang::De => {
-            for (i, c) in [rgb(18, 18, 18), rgb(221, 0, 0), rgb(255, 206, 0)].iter().enumerate() {
-                fill_rect_col(dc, &RECT { left: lx, top: ly + h * i as i32 / 3, right: lx + w, bottom: ly + h * (i as i32 + 1) / 3 }, *c);
-            }
-        }
-        Lang::Es => {
-            for (i, c) in [rgb(170, 21, 27), rgb(241, 191, 0), rgb(241, 191, 0), rgb(170, 21, 27)].iter().enumerate() {
-                fill_rect_col(dc, &RECT { left: lx, top: ly + h * i as i32 / 4, right: lx + w, bottom: ly + h * (i as i32 + 1) / 4 }, *c);
-            }
-        }
-        Lang::Pt => {
-            fill_rect_col(dc, &RECT { left: lx, top: ly, right: lx + w * 2 / 5, bottom: ly + h }, rgb(0, 102, 0));
-            fill_rect_col(dc, &RECT { left: lx + w * 2 / 5, top: ly, right: lx + w, bottom: ly + h }, rgb(220, 20, 30));
-        }
-        Lang::Ru => {
-            for (i, c) in [rgb(255, 255, 255), rgb(0, 57, 166), rgb(213, 43, 30)].iter().enumerate() {
-                fill_rect_col(dc, &RECT { left: lx, top: ly + h * i as i32 / 3, right: lx + w, bottom: ly + h * (i as i32 + 1) / 3 }, *c);
-            }
-        }
-        Lang::Tr => fill_rect_col(dc, &base, rgb(227, 10, 23)),
-        Lang::Zh | Lang::ZhHant => fill_rect_col(dc, &base, rgb(222, 41, 16)),
-        Lang::Ar => fill_rect_col(dc, &base, rgb(0, 108, 53)),
-    }
-}
-
-fn screen_scale() -> f32 {
+fn fit(dc: HDC, s: f32, text: &str, size: i32, weight: i32, max_w: i32) -> String {
     unsafe {
-        let width = GetSystemMetrics(SM_CXSCREEN) as f32;
-        (width / 1600.0).clamp(1.0, 2.2)
+        let max_px = px(s, max_w);
+        if measure(dc, text, px(s, size).max(8), weight) <= max_px {
+            return text.to_string();
+        }
+        let mut chars: Vec<char> = text.chars().collect();
+        while chars.len() > 1 {
+            chars.pop();
+            let cand: String = chars.iter().collect::<String>() + "…";
+            if measure(dc, &cand, px(s, size).max(8), weight) <= max_px {
+                return cand;
+            }
+        }
+        "…".into()
     }
 }
+
+unsafe fn draw_texts(dc: HDC, s: f32, app: &App) {
+    // Title bar
+    put(dc, s, 16, 6, "b", 22, SEMI, Align::Left, RED_BRIGHT);
+    wordmark(dc, s, 34, 11, 14);
+    put(dc, s, 118, 12, &format!("Loader  {}", update::VERSION), 12, MEDIUM, Align::Left, MUTED);
+    put(dc, s, MIN_X + WINBTN_W / 2, 9, "–", 16, MEDIUM, Align::Center, SOFT);
+    put(dc, s, CLOSE_X + WINBTN_W / 2, 9, "×", 16, MEDIUM, Align::Center, SOFT);
+
+    // Hero logo
+    put(dc, s, LX + 18, HERO_Y + 8, "b", 54, SEMI, Align::Left, RED_BRIGHT);
+    wordmark(dc, s, LX + 62, HERO_Y + 26, 30);
+    put(dc, s, LX + LW - 18, HERO_Y + 34, update::VERSION, 13, MEDIUM, Align::Right, MUTED);
+
+    let (status, _) = phase_text(app);
+    put(dc, s, LX + 40, HERO_Y + 94, &status, 15, SEMI, Align::Left, WHITE);
+    let detail = fit(dc, s, &app.install_status.replace("F8 (or RB + A)", "F3").replace("F8", "F3"), 12, REGULAR, LW - 40);
+    let detail_col = match app.install_tone {
+        Tone::Ok => SOFT,
+        Tone::Err => ERRCOL,
+        Tone::Neutral => MUTED,
+    };
+    put(dc, s, LX + 18, HERO_Y + 114, &detail, 12, REGULAR, Align::Left, detail_col);
+
+    put(
+        dc,
+        s,
+        PRI_X + PRI_W / 2,
+        PRI_Y + 11,
+        primary_label(app),
+        16,
+        SEMI,
+        Align::Center,
+        WHITE,
+    );
+    let browse = if app.install_dir.is_some() { "CHANGE FOLDER" } else { "CHOOSE FOLDER" };
+    put(dc, s, BROWSE_X + SEC_W / 2, SEC_Y + 5, browse, 11, SEMI, Align::Center, SOFT);
+    put(
+        dc,
+        s,
+        UNINST_X + SEC_W / 2,
+        SEC_Y + 5,
+        "UNINSTALL",
+        11,
+        SEMI,
+        Align::Center,
+        if app.install_dir.is_some() { SOFT } else { MUTED },
+    );
+
+    // Info cards
+    let game_value = match app.game {
+        PreviewGame::Loaded => "Loaded in game",
+        PreviewGame::Running => "Game found",
+        PreviewGame::NotRunning => "Not running",
+        PreviewGame::Auto => "Checking…",
+    };
+    let install_value = if app.install_dir.is_none() {
+        "Not installed"
+    } else if app.outdated {
+        "Needs refresh"
+    } else {
+        "Installed"
+    };
+    let game_value = if app.install_dir.is_none() && matches!(app.game, PreviewGame::NotRunning | PreviewGame::Auto) {
+        install_value
+    } else if matches!(app.game, PreviewGame::NotRunning) {
+        install_value
+    } else {
+        game_value
+    };
+    let cards: [(&str, String); 4] = [
+        ("GAME", game_value.to_string()),
+        ("BODYSOR", update::VERSION.to_string()),
+        ("MENU KEY", "F3".into()),
+        ("VISESOR", "Works alongside viseSOR".into()),
+    ];
+    for (i, (label, value)) in cards.iter().enumerate() {
+        let col = (i % 2) as i32;
+        let row = (i / 2) as i32;
+        let x = LX + col * (CARD_W + CARD_GAP);
+        let y = CARDS_Y + row * (CARD_H + CARD_GAP);
+        put(dc, s, x + 12, y + 8, label, 10, SEMI, Align::Left, RED_BRIGHT);
+        let shown = fit(dc, s, value, 13, MEDIUM, CARD_W - 22);
+        put(dc, s, x + 12, y + 28, &shown, 13, MEDIUM, Align::Left, WHITE);
+    }
+
+    // Update card
+    put(dc, s, LX + 16, UPD_Y + 10, "UPDATES", 10, SEMI, Align::Left, RED_BRIGHT);
+    let upd_line = if app.update_downloading {
+        app.update_status_short.clone()
+    } else if let Some(err) = &app.update_error {
+        format!("Update failed: {err}")
+    } else if app.has_update_banner() {
+        format!("{} is ready to install", app.update_tag())
+    } else if app.check_failed {
+        "Could not check for updates".into()
+    } else if app.update_status_short == "Offline" {
+        "Offline — updates could not be checked".into()
+    } else if app.update_checked_ok {
+        format!("Up to date  ·  {}", update::VERSION)
+    } else if app.update_status_short.is_empty() {
+        "Checking for updates…".into()
+    } else {
+        app.update_status_short.clone()
+    };
+    let upd_col = if app.update_error.is_some() || app.check_failed {
+        ERRCOL
+    } else if app.has_update_banner() {
+        AMBER
+    } else {
+        SOFT
+    };
+    let upd_shown = fit(dc, s, &upd_line, 13, MEDIUM, LW - 32);
+    put(dc, s, LX + 16, UPD_Y + 28, &upd_shown, 13, MEDIUM, Align::Left, upd_col);
+    if app.has_update_banner() {
+        let label = if app.update_manual_tag.is_some() && app.update_ready.is_none() {
+            "OPEN PAGE"
+        } else {
+            "UPDATE NOW"
+        };
+        put(dc, s, UPD_BTN_X + UPD_BTN_W / 2, UPD_BTN_Y + 8, label, 12, SEMI, Align::Center, WHITE);
+    }
+
+    // Links
+    let lang_name = lang::NAMES[lang::index().min(lang::COUNT - 1)];
+    let labels = [
+        (link_x(0), LINK_ROW1, lang_name),
+        (link_x(1), LINK_ROW1, "Check updates"),
+        (link_x(2), LINK_ROW1, "Install zip"),
+        (link_x(0), LINK_ROW2, "Reports folder"),
+        (link_x(1), LINK_ROW2, "Data folder"),
+        (link_x(2), LINK_ROW2, "Debug report"),
+    ];
+    for (x, y, label) in labels {
+        let shown = fit(dc, s, label, 11, MEDIUM, LINK_W - 10);
+        put(dc, s, x + LINK_W / 2, y + 6, &shown, 11, MEDIUM, Align::Center, SOFT);
+    }
+
+    if app.lang_open {
+        let top = drop_top();
+        for i in 0..lang::COUNT {
+            let y = top + DROP_PAD + i as i32 * DROP_ROW;
+            let selected = i == lang::index();
+            put(
+                dc,
+                s,
+                link_x(0) + 12,
+                y + 3,
+                lang::NAMES[i],
+                12,
+                if selected { SEMI } else { REGULAR },
+                Align::Left,
+                if selected { RED_BRIGHT } else { SOFT },
+            );
+        }
+    }
+
+    // Changelog
+    put(dc, s, RX + 18, CL_Y + 14, "Changelog", 16, SEMI, Align::Left, WHITE);
+    put(dc, s, RX + RW - 18, CL_Y + 18, "Added · Changed · Fixed · Removed", 11, REGULAR, Align::Right, MUTED);
+
+    let lines = changelog_lines(app);
+    let top = CL_Y + 44;
+    let bottom = CL_Y + CL_H - 12;
+    unsafe {
+        gdi::IntersectClipRect(dc, px(s, RX + 8), px(s, top), px(s, RX + RW - 16), px(s, bottom));
+    }
+    let mut y = top as f32 - app.changelog_scroll;
+    for (kind, text, rh) in &lines {
+        let rhf = *rh as f32;
+        if y + rhf >= top as f32 && y <= bottom as f32 {
+            let yi = y.round() as i32;
+            match kind {
+                LineKind::Version => put(dc, s, RX + 18, yi, text, 14, SEMI, Align::Left, WHITE),
+                LineKind::Section => put(dc, s, RX + 18, yi + 1, text, 12, SEMI, Align::Left, RED_BRIGHT),
+                LineKind::Item => put(dc, s, RX + 18, yi, text, 12, REGULAR, Align::Left, SOFT),
+                LineKind::Blank => {}
+            }
+        }
+        y += rhf;
+    }
+    unsafe {
+        gdi::SelectClipRgn(dc, null_mut());
+    }
+}
+
+unsafe fn draw_flag(_dc: HDC, _s: f32, _x: i32, _y: i32, _lang: Lang) {}
 
 fn px(scale: f32, value: i32) -> i32 {
     (value as f32 * scale).round() as i32
@@ -1909,15 +2256,11 @@ fn shorten(value: &str, max_chars: usize) -> String {
     let mut chars = value.chars();
     let clipped: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
-        format!(
-            "{}…",
-            clipped.chars().take(max_chars.saturating_sub(1)).collect::<String>()
-        )
+        format!("{}…", clipped.chars().take(max_chars.saturating_sub(1)).collect::<String>())
     } else {
         clipped
     }
 }
-
 unsafe fn ask_box(hwnd: HWND, text: &str, yes_no: bool) -> bool {
     let flags = if yes_no { MB_YESNO | MB_ICONQUESTION } else { MB_OK | MB_ICONINFORMATION };
     let answer = MessageBoxW(hwnd, wide(text).as_ptr(), wide("bodySOR").as_ptr(), flags);
@@ -2037,4 +2380,174 @@ unsafe fn save_loader_debug_report(hwnd: HWND, app: &mut App) {
         null_mut(),
         SW_SHOWNORMAL,
     );
+}
+
+
+// ---------------------------------------------------------------------
+// PNG preview exporter (--preview-dir <dir>)
+// ---------------------------------------------------------------------
+
+
+fn ready_clone() -> App {
+    let mut ready = base_app(1.0);
+    ready.preview_mode = true;
+    ready.install_dir = Some(std::path::PathBuf::from(r"C:\Games\vodka-continued"));
+    ready.outdated = false;
+    ready.install_tone = Tone::Ok;
+    ready.install_status = "Ready in C:\\Games\\vodka-continued — press F3 in game.".into();
+    ready.game = PreviewGame::NotRunning;
+    ready.update_checked_ok = true;
+    ready.update_status_short = "Up to date".into();
+    ready.preview_pulse = 0.85;
+    ready.focus = Some(Hover::InstallBtn);
+    ready
+}
+
+fn upd_clone() -> App {
+    let mut upd = ready_clone();
+    upd.focus = None;
+    upd.preview_pulse = 0.0;
+    upd.update_checked_ok = false;
+    upd.preview_update_tag = Some("v0.10".into());
+    upd.online_changelog = changelog::parse(
+        "## v0.10 (available)\n### Added\n- Example notes shown when a newer release is available.\n",
+    )
+    .into_iter()
+    .next();
+    upd
+}
+
+pub fn render_previews(out_dir: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    let installed = std::path::PathBuf::from(r"C:\Games\vodka-continued");
+
+    let mut waiting = base_app(1.0);
+    waiting.preview_mode = true;
+    waiting.install_dir = None;
+    waiting.outdated = false;
+    waiting.install_tone = Tone::Neutral;
+    waiting.install_status = "Choose your game folder to install bodySOR.".into();
+    waiting.game = PreviewGame::NotRunning;
+    waiting.update_checked_ok = true;
+    waiting.update_status_short = "Up to date".into();
+    waiting.preview_pulse = 0.0;
+    render_one_preview(&waiting, px(1.0, W), px(1.0, H), &out_dir.join("01_waiting.png"))?;
+
+    let mut ready = base_app(1.0);
+    ready.preview_mode = true;
+    ready.install_dir = Some(installed.clone());
+    ready.outdated = false;
+    ready.install_tone = Tone::Ok;
+    ready.install_status = format!("Ready in C:\\Games\\vodka-continued — press F3 in game.");
+    ready.game = PreviewGame::NotRunning;
+    ready.update_checked_ok = true;
+    ready.update_status_short = "Up to date".into();
+    ready.preview_pulse = 0.85;
+    ready.focus = Some(Hover::InstallBtn);
+    render_one_preview(&ready, px(1.0, W), px(1.0, H), &out_dir.join("02_ready.png"))?;
+
+    let mut injected = ready_clone();
+    injected.focus = None;
+    injected.game = PreviewGame::Loaded;
+    injected.preview_pulse = 0.0;
+    injected.install_status = "bodySOR is loaded in the game — press F3 to open the menu.".into();
+    render_one_preview(&injected, px(1.0, W), px(1.0, H), &out_dir.join("03_injected.png"))?;
+
+    let mut upd = ready_clone();
+    upd.focus = None;
+    upd.preview_pulse = 0.0;
+    upd.update_checked_ok = false;
+    upd.preview_update_tag = Some("v0.10".into());
+    upd.preview_update_notes = vec!["A newer bodySOR is available.".into()];
+    upd.online_changelog = changelog::parse(
+        "## v0.10 (available)\n### Added\n- Example notes shown when a newer release is available.\n",
+    )
+    .into_iter()
+    .next();
+    render_one_preview(&upd, px(1.0, W), px(1.0, H), &out_dir.join("04_update_available.png"))?;
+
+    let mut dl = upd_clone();
+    dl.update_downloading = true;
+    dl.update_status_short = "Downloading v0.10…".into();
+    dl.preview_update_tag = Some("v0.10".into());
+    render_one_preview(&dl, px(1.0, W), px(1.0, H), &out_dir.join("05_downloading.png"))?;
+
+    let mut err = ready_clone();
+    err.focus = None;
+    err.preview_pulse = 0.0;
+    err.install_tone = Tone::Err;
+    err.install_status = "Could not install bodySOR: the game folder is not writable.".into();
+    err.update_error = None;
+    err.game = PreviewGame::NotRunning;
+    render_one_preview(&err, px(1.0, W), px(1.0, H), &out_dir.join("06_error.png"))?;
+
+    let mut scrolled = ready_clone();
+    scrolled.focus = None;
+    scrolled.preview_pulse = 0.4;
+    scrolled.changelog_scroll = 220.0;
+    scrolled.changelog_target = 220.0;
+    render_one_preview(&scrolled, px(1.0, W), px(1.0, H), &out_dir.join("07_changelog_scrolled.png"))?;
+
+    let mut dpi = ready_clone();
+    dpi.scale = 1.5;
+    dpi.preview_pulse = 0.7;
+    dpi.focus = Some(Hover::InstallBtn);
+    render_one_preview(&dpi, px(1.5, W), px(1.5, H), &out_dir.join("08_dpi_150.png"))?;
+
+    // Kept for the older preview names.
+    render_one_preview(&ready, px(1.0, W), px(1.0, H), &out_dir.join("loader_up_to_date.png"))?;
+    render_one_preview(&upd, px(1.0, W), px(1.0, H), &out_dir.join("loader_update_available.png"))?;
+    Ok(())
+}
+
+fn render_one_preview(app: &App, w: i32, h: i32, path: &std::path::Path) -> Result<(), String> {
+    unsafe {
+        let screen = gdi::GetDC(null_mut());
+        let (mem, bmp, bits) = paint_to_dib(screen, w, h, app.scale, app).ok_or("CreateDIBSection failed")?;
+        let raw = std::slice::from_raw_parts(bits, (w * h * 4) as usize);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for (src, dst) in raw.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = 255;
+        }
+        DeleteObject(bmp as HGDIOBJ);
+        DeleteDC(mem);
+        gdi::ReleaseDC(null_mut(), screen);
+        write_png(path, w as u32, h as u32, &rgba)
+    }
+}
+
+fn write_png(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), String> {
+    let mut raw = Vec::with_capacity((w as usize * 4 + 1) * h as usize);
+    for y in 0..h as usize {
+        raw.push(0);
+        raw.extend_from_slice(&rgba[y * w as usize * 4..(y + 1) * w as usize * 4]);
+    }
+    let idat = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6);
+    let mut out = Vec::with_capacity(idat.len() + 128);
+    out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    push_png_chunk(&mut out, b"IHDR", &ihdr);
+    push_png_chunk(&mut out, b"IDAT", &idat);
+    push_png_chunk(&mut out, b"IEND", &[]);
+    std::fs::write(path, out).map_err(|e| e.to_string())
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in kind.iter().chain(data.iter()) {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    out.extend_from_slice(&(!crc).to_be_bytes());
 }

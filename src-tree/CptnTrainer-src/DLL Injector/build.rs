@@ -8,7 +8,8 @@
 
 fn visesor_meta() {
     let manifest = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let vpath = manifest.join("../../VERSION");
+    let root_v = manifest.join("../../../VERSION");
+    let vpath = if root_v.is_file() { root_v } else { manifest.join("../../VERSION") };
     println!("cargo:rerun-if-changed={}", vpath.display());
     let raw = std::fs::read_to_string(&vpath).unwrap_or_else(|_| "0.01".into());
     let trimmed = raw.trim().trim_start_matches(['v', 'V']);

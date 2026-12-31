@@ -1,5 +1,21 @@
 # bodySOR Changelog
 
+## v0.09 - 2026-12-31
+
+### Changed
+- The loader window has a new look in the same style as the bodySOR menu: matte black, a red glowing edge, the red b logo, and red buttons.
+- The loader is now a compact window with its own title bar. You can drag it by the title bar, and minimize or close it from the top right.
+- The left side shows the logo, the version, and a status line with a coloured dot: waiting, ready, game found, loaded in game, update available, downloading, or an error.
+- The main action is one large red button: Install, Reinstall, or Update Trainer. Change folder and Uninstall sit just below it.
+- Small cards show the game status, the bodySOR version, the menu key (F3), and that bodySOR works alongside viseSOR.
+- Updates have their own section with a progress bar and an Update now button.
+- The changelog is on the right and scrolls smoothly. Quick links open the reports folder and the data folder, and the language, update check, zip install and debug report stay available.
+
+### Fixed
+- The loader now shows the bodySOR name and the current version, instead of the old viseSOR name and v0.01.
+- The loader follows the Windows display scaling from 100% to 200%.
+- The loader uses the keyboard (Tab, Enter, arrows) and a controller, and it redraws only when something changes, so it stays quiet while idle.
+
 ## v0.08 - 2026-12-31
 
 ### Changed

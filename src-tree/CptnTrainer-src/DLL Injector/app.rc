@@ -1,8 +1,8 @@
 1 ICON "src/icon.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,0,2,0
-PRODUCTVERSION 0,0,2,0
+FILEVERSION 0,0,9,0
+PRODUCTVERSION 0,0,9,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -13,13 +13,13 @@ BEGIN
   BEGIN
     BLOCK "040904B0"
     BEGIN
-      VALUE "CompanyName", "viseSOR"
-      VALUE "FileDescription", "viseSOR Loader"
-      VALUE "FileVersion", "0.02"
-      VALUE "InternalName", "viseSOR-Injector"
-      VALUE "OriginalFilename", "viseSOR-Injector.exe"
-      VALUE "ProductName", "viseSOR"
-      VALUE "ProductVersion", "0.02"
+      VALUE "CompanyName", "bodySOR"
+      VALUE "FileDescription", "bodySOR Loader"
+      VALUE "FileVersion", "0.09"
+      VALUE "InternalName", "bodySOR-Injector"
+      VALUE "OriginalFilename", "bodySOR-Injector.exe"
+      VALUE "ProductName", "bodySOR"
+      VALUE "ProductVersion", "0.09"
     END
   END
   BLOCK "VarFileInfo"
