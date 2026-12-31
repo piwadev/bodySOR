@@ -14,7 +14,7 @@ fn save_shot(studio: &mut BodySorStudio, w: u32, h: u32, fonts: &StudioFonts, pa
 }
 
 fn main() {
-    let out_dir = PathBuf::from(r"Z:\workspace\bodysor\preview\v0.03");
+    let out_dir = PathBuf::from(r"Z:\workspace\bodysor\preview\v0.04");
     let _ = std::fs::create_dir_all(&out_dir);
 
     let (w, h) = (1920u32, 1080u32);
@@ -104,7 +104,16 @@ fn main() {
     studio.state.save_appearance("Evening Streetwear".into(), 1735600000);
     save_shot(&mut studio, w, h, &fonts, &out_dir.join("10_saved_characters.png"));
 
-    // 11. Settings
+    // 11. Settings (with live v0.04 wardrobe sync status + outfit change animation)
+    studio.wardrobe_sync_supported = true;
+    studio.wardrobe_pool_used = 412;
+    studio.wardrobe_pool_most = 5700;
+    studio.wardrobe_pending_count = 0;
+    for id in studio.state.owned_items.iter().take(42).copied().collect::<Vec<_>>() {
+        studio.state.synced_wardrobe_items.insert(id);
+    }
+    studio.state.failed_wardrobe_items.insert(999_001, "no in-game wardrobe slot".into());
+    studio.state.failed_wardrobe_items.insert(999_002, "no in-game wardrobe slot".into());
     studio.tab = MainTab::Settings;
     save_shot(&mut studio, w, h, &fonts, &out_dir.join("11_settings.png"));
 
@@ -182,5 +191,29 @@ fn main() {
     studio.category_menu_open = true;
     save_shot(&mut studio, w, h, &fonts, &out_dir.join("16_category_menu.png"));
 
+    // 17. Import Share Code modal (offline BSOR1- round-trip + owned/missing preview)
+    let sample_items: Vec<u32> = studio.catalog.items.iter().take(5).map(|i| i.id).collect();
+    let payload = bodysor_core::share::SharePayload {
+        character: CharacterId::Jason,
+        name: "Vice Night Cruiser".to_string(),
+        items: sample_items.clone(),
+    };
+    let code5 = bodysor_core::share::encode_offline_code(&payload).unwrap();
+    let decoded5 = bodysor_core::share::decode_offline_code(&code5).unwrap();
+    assert_eq!(decoded5.items, sample_items);
+    let payload10 = bodysor_core::share::SharePayload {
+        character: CharacterId::Lucia,
+        name: "Ocean Beach Club".to_string(),
+        items: studio.catalog.items.iter().take(10).map(|i| i.id).collect(),
+    };
+    let code10 = bodysor_core::share::encode_offline_code(&payload10).unwrap();
+    println!("SHARE_CODE_CHECK: 5-piece len={} ({}) | 10-piece len={}", code5.len(), code5, code10.len());
+    studio.category_menu_open = false;
+    studio.state.active_character = CharacterId::Jason;
+    studio.tab = MainTab::Outfits;
+    studio.outfits_subtab = cptn_trainer_menu::bodysor_ui::OutfitsSubTab::Custom;
+    studio.text_buf = code5;
+    studio.modal = cptn_trainer_menu::bodysor_ui::ModalKind::ImportOutfitCode;
+    save_shot(&mut studio, w, h, &fonts, &out_dir.join("17_import_share_code.png"));
     println!("Rendered previews!");
 }

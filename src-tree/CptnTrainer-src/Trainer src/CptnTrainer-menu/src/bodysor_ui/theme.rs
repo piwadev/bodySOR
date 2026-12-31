@@ -74,6 +74,7 @@ pub enum ModalKind {
     AdminSetPin,
     AdminEditPrice(u32),
     ConfirmBuyAll(u8),
+    ImportOutfitCode,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +92,12 @@ pub enum HitAction {
     ToggleCategoryMenu,
     BuyAllPrompt(u8),
     ToggleForceOutfit,
+    ToggleDressAnimation,
+    RetryWardrobeSync,
+    OpenImportOutfitModal,
+    ShareCustomOutfit(String),
+    PasteModalText,
+    PreviewImportedOutfit,
     CloseCategoryMenu,
     StepCategory(i32),
     SelectCategory(usize),

@@ -132,7 +132,28 @@ impl BodySorStudio {
             }
         }
         self.persist();
+        self.queue_unsynced_wardrobe_items();
         self.toast(format!("Unlocked {n} pieces for ${cost}."), false);
+    }
+
+    /// Queues any owned clothing items not yet confirmed in GTA VI's in-game wardrobe.
+    pub fn queue_unsynced_wardrobe_items(&mut self) {
+        #[cfg(windows)]
+        {
+            let pending: Vec<u32> = self
+                .state
+                .owned_items
+                .iter()
+                .copied()
+                .filter(|id| {
+                    !self.state.synced_wardrobe_items.contains(id)
+                        && !self.state.failed_wardrobe_items.contains_key(id)
+                })
+                .collect();
+            if !pending.is_empty() {
+                bodysor_bridge::enqueue(BridgeCmd::QueueWardrobeSync { items: pending });
+            }
+        }
     }
 
 
@@ -458,12 +479,20 @@ impl BodySorStudio {
                 self.cam_preset, self.cam_yaw, self.cam_zoom
             ),
             runtime_summary: format!(
-                "connected={} metaped={} bodyshape={} pose_morphs={} worn={}",
+                "connected={} metaped={} bodyshape={} pose_morphs={} worn={} dress_anim={} wardrobe_sync(supported={} synced={} pending={} failed={} pool={}/{}) share_backend={}",
                 self.game_connected,
                 self.metaped_ready,
                 self.bodyshape_ready,
                 self.pose_morphs_ready,
-                self.live_worn_count
+                self.live_worn_count,
+                self.state.settings.dress_animation,
+                self.wardrobe_sync_supported,
+                self.state.synced_wardrobe_items.len(),
+                self.wardrobe_pending_count,
+                self.state.failed_wardrobe_items.len(),
+                self.wardrobe_pool_used,
+                self.wardrobe_pool_most,
+                if self.state.settings.share_backend_url.trim().is_empty() { "offline-fallback" } else { "configured" }
             ),
             diag_lines,
             scale: self.last_scale,
@@ -537,6 +566,71 @@ impl BodySorStudio {
                 } else {
                     self.modal = ModalKind::ConfirmBuyAll(scope);
                     let _ = cost;
+                }
+            }
+            HitAction::ToggleDressAnimation => {
+                self.state.settings.dress_animation = !self.state.settings.dress_animation;
+                self.persist();
+                self.toast(
+                    if self.state.settings.dress_animation {
+                        "Outfit change animation enabled (auto-skips when unsafe)."
+                    } else {
+                        "Outfit change animation disabled (instant swap)."
+                    },
+                    false,
+                );
+            }
+            HitAction::RetryWardrobeSync => {
+                self.state.failed_wardrobe_items.clear();
+                self.persist();
+                self.queue_unsynced_wardrobe_items();
+                self.toast("Queued owned clothing for in-game wardrobe sync.", false);
+            }
+            HitAction::OpenImportOutfitModal => {
+                self.text_buf.clear();
+                self.modal = ModalKind::ImportOutfitCode;
+            }
+            HitAction::PasteModalText => {
+                if let Some(clip) = super::clipboard::paste_text() {
+                    self.text_buf = clip;
+                } else {
+                    self.toast("Clipboard is empty.", true);
+                }
+            }
+            HitAction::PreviewImportedOutfit => {
+                let backend = bodysor_core::share::UnconfiguredBackend;
+                match bodysor_core::share::parse_any_code(&self.text_buf, &backend) {
+                    Ok(payload) => {
+                        let items = payload.items.clone();
+                        let label = payload.name.clone();
+                        let act = self.preview.apply_manual(PreviewTarget {
+                            items,
+                            label: label.clone(),
+                        });
+                        self.apply_preview_action(act);
+                        self.toast(format!("Previewing \"{label}\" on your character."), false);
+                    }
+                    Err(e) => self.toast(e.user_message(), true),
+                }
+            }
+            HitAction::ShareCustomOutfit(cid) => {
+                if let Some(o) = self.state.active_profile().custom_outfits.iter().find(|o| o.id == cid).cloned() {
+                    let payload = bodysor_core::share::SharePayload {
+                        character: self.state.active_character.clone(),
+                        name: o.name.clone(),
+                        items: o.items.clone(),
+                    };
+                    match bodysor_core::share::encode_offline_code(&payload) {
+                        Ok(code) => {
+                            let copied = super::clipboard::copy_text(&code);
+                            if copied {
+                                self.toast(format!("Copied offline share code ({} chars) to clipboard.", code.len()), false);
+                            } else {
+                                self.toast(format!("Share code: {code}"), false);
+                            }
+                        }
+                        Err(e) => self.toast(e.user_message(), true),
+                    }
                 }
             }
             HitAction::ToggleForceOutfit => {
@@ -808,7 +902,7 @@ impl BodySorStudio {
                     #[cfg(windows)]
                     {
                         let id = bodysor_bridge::next_cmd_id();
-                        bodysor_bridge::enqueue(BridgeCmd::EquipOutfit { id, items });
+                        bodysor_bridge::enqueue(BridgeCmd::EquipOutfit { id, items, animate: self.state.settings.dress_animation });
                     }
                     self.persist();
                     self.toast("Equipped custom outfit", false);
@@ -1171,6 +1265,7 @@ impl BodySorStudio {
             bodysor_bridge::enqueue(BridgeCmd::EquipOutfit {
                 id: cmd_id,
                 items: o.items,
+                animate: self.state.settings.dress_animation,
             });
             return;
         }
@@ -1288,6 +1383,32 @@ impl BodySorStudio {
                     self.toast("Enter a valid whole number price", true);
                 }
             }
+            ModalKind::ImportOutfitCode => {
+                let backend = bodysor_core::share::UnconfiguredBackend;
+                match bodysor_core::share::parse_any_code(&txt, &backend) {
+                    Ok(payload) => {
+                        if self.state.active_profile().custom_outfits.len() >= 50 {
+                            self.toast("Your clothing bag is full (50 outfits). Delete one first.", true);
+                            return;
+                        }
+                        let owned_n = payload.items.iter().filter(|id| self.state.owned_items.contains(id)).count();
+                        let missing_n = payload.items.len().saturating_sub(owned_n);
+                        let name = payload.name.clone();
+                        self.state.create_custom_outfit(payload.name, payload.items, now_unix());
+                        self.cancel_active_preview();
+                        self.persist();
+                        if missing_n == 0 {
+                            self.toast(format!("Imported \"{name}\" into your clothing bag."), false);
+                        } else {
+                            self.toast(format!("Imported \"{name}\" ({owned_n} owned, {missing_n} missing)."), false);
+                        }
+                    }
+                    Err(e) => {
+                        self.modal = ModalKind::ImportOutfitCode;
+                        self.toast(e.user_message(), true);
+                    }
+                }
+            }
             ModalKind::None => {}
         }
     }
@@ -1302,6 +1423,17 @@ impl BodySorStudio {
                     res.id, res.ok
                 ));
                 self.pending_commits.push(late);
+            }
+            if let BridgeResultKind::WardrobeSyncBatch { added, no_slot } = res.kind {
+                for id in added {
+                    self.state.synced_wardrobe_items.insert(id);
+                    self.state.failed_wardrobe_items.remove(&id);
+                }
+                for id in no_slot {
+                    self.state.failed_wardrobe_items.insert(id, "no in-game wardrobe slot".into());
+                }
+                self.persist();
+                continue;
             }
             if let BridgeResultKind::ToggleOutfit { stripped } = res.kind {
                 self.outfit_stripped = stripped;
@@ -1364,6 +1496,9 @@ impl BodySorStudio {
                         }
                         let _ = self.state.equip_item(&self.catalog, item_id);
                         self.persist();
+                        if buy || self.state.settings.free_mode {
+                            self.queue_unsynced_wardrobe_items();
+                        }
                         self.toast(
                             if buy {
                                 "Purchased & equipped"
@@ -1396,6 +1531,9 @@ impl BodySorStudio {
                             let _ = self.state.equip_item(&self.catalog, it);
                         }
                         self.persist();
+                        if buy || self.state.settings.free_mode {
+                            self.queue_unsynced_wardrobe_items();
+                        }
                         self.toast(
                             if buy {
                                 "Purchased & equipped outfit"

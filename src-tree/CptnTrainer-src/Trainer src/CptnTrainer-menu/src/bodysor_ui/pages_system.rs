@@ -181,13 +181,28 @@ impl BodySorStudio {
         let mx = self.last_mouse.0;
         let my = self.last_mouse.1;
         let pad = sc(14.0, s);
-        let row_h = sc(68.0, s);
+        let row_h = sc(62.0, s);
         let mut ry = y;
 
-        let rows: Vec<(&str, &str, String, bool, HitAction)> = vec![
+        let synced_n = self.state.synced_wardrobe_items.len();
+        let failed_n = self.state.failed_wardrobe_items.len();
+        let pending_n = self.wardrobe_pending_count;
+        let sync_desc = if !self.game_connected {
+            format!("Synced {synced_n} · Skipped {failed_n} · Connects when in-game (bodySOR wardrobe stays source of truth).")
+        } else if !self.wardrobe_sync_supported {
+            "Unavailable on this game build. Your bodySOR wardrobe still works normally.".to_string()
+        } else {
+            let pool_txt = if self.wardrobe_pool_most > 0 {
+                format!(" · Pool {}/{}", self.wardrobe_pool_used, self.wardrobe_pool_most)
+            } else {
+                String::new()
+            };
+            format!("Synced {synced_n} · Pending {pending_n} · Skipped {failed_n}{pool_txt}")
+        };
+        let rows: Vec<(&str, String, String, bool, HitAction)> = vec![
             (
                 "Preview while browsing",
-                "Show a piece on your character while you browse. Click again to wear it.",
+                "Show a piece on your character while you browse. Click again to wear it.".into(),
                 if self.state.settings.preview_while_browsing {
                     "ON".into()
                 } else {
@@ -198,7 +213,7 @@ impl BodySorStudio {
             ),
             (
                 "Free mode",
-                "Buy and wear store pieces without spending your balance.",
+                "Buy and wear store pieces without spending your balance.".into(),
                 if self.state.settings.free_mode {
                     "ON".into()
                 } else {
@@ -209,14 +224,28 @@ impl BodySorStudio {
             ),
             (
                 "Keep this outfit on",
-                "Put your outfit back on if the game changes it. Pauses in cutscenes.",
+                "Put your outfit back on if the game changes it. Pauses in cutscenes.".into(),
                 if self.state.settings.force_outfit { "ON".into() } else { "OFF".into() },
                 self.state.settings.force_outfit,
                 HitAction::ToggleForceOutfit,
             ),
             (
+                "Outfit change animation",
+                "Take-off and put-on sequence on outfit change. Skips when unsafe.".into(),
+                if self.state.settings.dress_animation { "ON".into() } else { "OFF".into() },
+                self.state.settings.dress_animation,
+                HitAction::ToggleDressAnimation,
+            ),
+            (
+                "In-game wardrobe sync",
+                sync_desc,
+                if failed_n > 0 { "Retry failed".into() } else { "Sync now".into() },
+                false,
+                HitAction::RetryWardrobeSync,
+            ),
+            (
                 "Menu key",
-                "Change the key that opens and closes bodySOR. Default is F3.",
+                "Change the key that opens and closes bodySOR. Default is F3.".into(),
                 if self.rebinding_open_key {
                     "Press any key...".into()
                 } else {
@@ -227,21 +256,21 @@ impl BodySorStudio {
             ),
             (
                 "Save and backups",
-                "Every change is saved, with backups kept in case something goes wrong.",
+                "Every change is saved, with backups kept in case something goes wrong.".into(),
                 "Save now".into(),
                 false,
                 HitAction::ManualSave,
             ),
             (
                 "Import from viseSOR",
-                "Bring over Jason and Lucia body sliders saved by viseSOR.",
+                "Bring over Jason and Lucia body sliders saved by viseSOR.".into(),
                 "Import".into(),
                 false,
                 HitAction::RunViseSorMigration,
             ),
             (
                 "Troubleshooting report",
-                "Save a report of crashes and clothing problems you can send.",
+                "Save a report of crashes and clothing problems you can send.".into(),
                 "Save report".into(),
                 false,
                 HitAction::SaveDebugReport,
@@ -253,14 +282,14 @@ impl BodySorStudio {
             if i > 0 {
                 fill_rect(cv, x, ry, w, 1, HAIRLINE);
             }
-            let is_toggle = matches!(act, HitAction::TogglePreviewWhileBrowsing | HitAction::ToggleFreeMode | HitAction::ToggleForceOutfit);
+            let is_toggle = matches!(act, HitAction::TogglePreviewWhileBrowsing | HitAction::ToggleFreeMode | HitAction::ToggleForceOutfit | HitAction::ToggleDressAnimation);
             let bw = if is_toggle { sc(40.0, s) } else { (fonts.small.measure(&btn_lbl) as i32 + sc(28.0, s)).max(sc(96.0, s)) };
             let bh = if is_toggle { sc(22.0, s) } else { sc(34.0, s) };
             let bx = x + w - bw;
             let by = ry + (row_h - bh) / 2;
             let max_tw = (bx - x - sc(24.0, s)).max(sc(100.0, s));
             draw_text_clipped(cv, &fonts.body, x, ry + sc(24.0, s), max_tw, title, TEXT_PRI);
-            draw_text_clipped(cv, &fonts.small, x, ry + sc(46.0, s), max_tw, desc, TEXT_MUTED);
+            draw_text_clipped(cv, &fonts.small, x, ry + sc(46.0, s), max_tw, &desc, TEXT_MUTED);
             if is_toggle {
                 draw_switch(cv, primary, bx, by, bw, bh);
                 self.hits.push(HitBox { x0: x, y0: ry, x1: x + w, y1: ry + row_h, action: act });

@@ -9,6 +9,7 @@ pub mod native_pack;
 pub mod png_out;
 pub mod preview;
 pub mod render;
+pub mod share;
 pub mod sliders;
 pub mod state;
 pub mod storage;

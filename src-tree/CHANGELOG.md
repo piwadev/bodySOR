@@ -1,5 +1,20 @@
 # bodySOR Changelog
 
+## v0.04
+
+### Added
+- In-game wardrobe sync: clothing bought through bodySOR is committed into GTA VI's own in-game wardrobe via the verified 1.0.2.1 transaction route (quiet reason to avoid HUD spam), paced at >= 650 ms between commits and respecting the ~5,700 shared slot pool with a 32-slot safety margin. Unsynced items resume automatically after restart while bodySOR's wardrobe remains the source of truth.
+- In-game wardrobe sync status and Retry failed / Sync now control in Settings, plus full sync breakdown (supported, synced, pending, skipped/no-slot items, pool occupancy) in the troubleshooting debug report.
+- Toggleable outfit change animation (Settings -> Outfit change animation): runs a staged take-off, midpoint outfit swap, and put-on sequence using verified GTA VI 1.0.2.1 task/clothing natives, and automatically skips or aborts cleanly whenever unsafe (vehicle, swimming, combat, cutscene, or ragdoll).
+- Outfit share codes with pluggable 12-character online lookup backend interface (`ShareBackend`) and immediate offline fallback (`BSOR1-...` self-contained codes, ~64 chars for a 5-piece outfit / ~88 chars for a 10-piece outfit).
+- Share button on each clothing bag outfit (copies code to the Windows clipboard) and Import modal in Outfits with Paste button / Ctrl+V support, live decoded preview of outfit name, character, and owned vs. missing pieces, plus live character Preview before importing.
+
+### Changed
+- Added `IS_PED_RAGDOLL` to unsafe-moment detection alongside vehicle, swimming, combat, and cutscene checks.
+- Tightened Outfits header buttons (`Import`, `Take outfit off`, `Save look`) so there is clear breathing room beside the Clothing bag tab.
+
+### Fixed
+- Items that have no in-game wardrobe slot (such as grooming/hair slots or unsupported builds) are marked plainly as skipped instead of being faked or retried indefinitely.
 ## v0.03
 
 ### Added

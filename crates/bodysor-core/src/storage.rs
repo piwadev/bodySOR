@@ -113,6 +113,15 @@ pub fn serialize_state(state: &BodySorState) -> String {
         "owned_outfits".into(),
         Value::Array(state.owned_outfits.iter().map(|s| Value::String(s.clone())).collect()),
     );
+    root.insert(
+        "synced_wardrobe_items".into(),
+        Value::Array(state.synced_wardrobe_items.iter().map(|&id| Value::Integer(id as i64)).collect()),
+    );
+    let mut failed_tbl = toml::map::Map::new();
+    for (&id, why) in &state.failed_wardrobe_items {
+        failed_tbl.insert(id.to_string(), Value::String(why.clone()));
+    }
+    root.insert("failed_wardrobe_items".into(), Value::Table(failed_tbl));
 
     let mut set = toml::map::Map::new();
     set.insert("open_key".into(), Value::Integer(state.settings.open_key as i64));
@@ -122,6 +131,8 @@ pub fn serialize_state(state: &BodySorState) -> String {
     set.insert("free_mode".into(), Value::Boolean(state.settings.free_mode));
     set.insert("preview_camera".into(), Value::Boolean(state.settings.preview_camera));
     set.insert("force_outfit".into(), Value::Boolean(state.settings.force_outfit));
+    set.insert("dress_animation".into(), Value::Boolean(state.settings.dress_animation));
+    set.insert("share_backend_url".into(), Value::String(state.settings.share_backend_url.clone()));
     root.insert("settings".into(), Value::Table(set));
 
     let mut profs = toml::map::Map::new();
@@ -287,6 +298,16 @@ pub fn deserialize_state(raw: &str, catalog: &mut Catalog) -> Result<BodySorStat
     if let Some(arr) = tbl.get("owned_outfits").and_then(Value::as_array) {
         state.owned_outfits = arr.iter().filter_map(Value::as_str).map(String::from).collect();
     }
+    if let Some(arr) = tbl.get("synced_wardrobe_items").and_then(Value::as_array) {
+        state.synced_wardrobe_items = arr.iter().filter_map(Value::as_integer).map(|v| v as u32).collect();
+    }
+    if let Some(ft) = tbl.get("failed_wardrobe_items").and_then(Value::as_table) {
+        for (k, v) in ft {
+            if let (Ok(id), Some(why)) = (k.parse::<u32>(), v.as_str()) {
+                state.failed_wardrobe_items.insert(id, why.to_string());
+            }
+        }
+    }
 
     if let Some(set) = tbl.get("settings").and_then(Value::as_table) {
         if let Some(v) = set.get("open_key").and_then(Value::as_integer) { state.settings.open_key = v as u32; }
@@ -296,6 +317,8 @@ pub fn deserialize_state(raw: &str, catalog: &mut Catalog) -> Result<BodySorStat
         if let Some(v) = set.get("free_mode").and_then(Value::as_bool) { state.settings.free_mode = v; }
         if let Some(v) = set.get("preview_camera").and_then(Value::as_bool) { state.settings.preview_camera = v; }
         if let Some(v) = set.get("force_outfit").and_then(Value::as_bool) { state.settings.force_outfit = v; }
+        if let Some(v) = set.get("dress_animation").and_then(Value::as_bool) { state.settings.dress_animation = v; }
+        if let Some(v) = set.get("share_backend_url").and_then(Value::as_str) { state.settings.share_backend_url = v.to_string(); }
     }
 
     let read_f32_map = |t: Option<&toml::map::Map<String, Value>>| -> BTreeMap<String, f32> {

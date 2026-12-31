@@ -234,7 +234,7 @@ impl BodySorStudio {
             self.hits.push(HitBox { x0: bx, y0: row_y, x1: bx + half, y1: row_y + row_h, action: HitAction::SwitchCharacter(cid.clone()) });
         }
         let mut bx = x + seg_w + sc(12.0, s);
-        let tog_lbl = if self.outfit_stripped { "Put clothes back" } else { "Take outfit off" };
+        let tog_lbl = if self.outfit_stripped { "Re-dress" } else { "Undress" };
         let tog_w = fonts.small.measure(tog_lbl) as i32 + sc(28.0, s);
         draw_quiet_button(cv, &mut self.hits, &fonts.small, bx, row_y, tog_w, row_h, tog_lbl, mx >= bx && mx < bx + tog_w && my >= row_y && my < row_y + row_h, TEXT_SEC, HitAction::ToggleOutfitStripped);
         bx += tog_w + sc(4.0, s);
@@ -674,11 +674,11 @@ impl BodySorStudio {
             let lw = fonts.body.measure(&lbl) as i32 + sc(8.0, s);
             let hov = mx >= bx && mx < bx + lw && my >= y && my < y + top_h;
             let used = draw_underline_tab(cv, &mut self.hits, &fonts.body, bx, y, top_h + sc(6.0, s), &lbl, act, hov, s, HitAction::SelectOutfitsSubTab(st));
-            bx += used + sc(24.0, s);
+            bx += used + sc(16.0, s);
         }
 
         let tog_w = sc(112.0, s);
-        let save_w = sc(132.0, s);
+        let save_w = sc(102.0, s);
         let save_x = x + w - save_w;
         let tog_x = save_x - tog_w - sc(6.0, s);
         let tog_lbl = if self.outfit_stripped {
@@ -686,8 +686,17 @@ impl BodySorStudio {
         } else {
             "Take outfit off"
         };
-        let tog_w = fonts.small.measure(tog_lbl) as i32 + sc(24.0, s);
+        let tog_w = fonts.small.measure(tog_lbl) as i32 + sc(18.0, s);
         let tog_x = save_x - tog_w - sc(6.0, s);
+        let imp_lbl = "Import";
+        let imp_w = fonts.small.measure(imp_lbl) as i32 + sc(18.0, s);
+        let imp_x = tog_x - imp_w - sc(6.0, s);
+        draw_quiet_button(
+            cv, &mut self.hits, &fonts.small,
+            imp_x, y, imp_w, top_h, imp_lbl,
+            mx >= imp_x && mx < imp_x + imp_w && my >= y && my < y + top_h,
+            TEXT_SEC, HitAction::OpenImportOutfitModal,
+        );
         draw_quiet_button(
             cv,
             &mut self.hits,
@@ -709,7 +718,7 @@ impl BodySorStudio {
             y,
             save_w,
             top_h,
-            "Save current look",
+            "Save look",
             true,
             mx >= save_x && mx < save_x + save_w && my >= y && my < y + top_h,
             HitAction::CreateCustomOutfitPrompt,
@@ -946,8 +955,9 @@ impl BodySorStudio {
                         HitAction::EquipCustomOutfit(o.id.clone()),
                     );
                     ax += wear_w + sc(6.0, s);
-                    let actions: [(&str, HitAction); 5] = [
+                    let actions: [(&str, HitAction); 6] = [
                         (if is_prev { "Stop preview" } else { "Preview" }, HitAction::PreviewCustomOutfit(o.id.clone())),
+                        ("Share", HitAction::ShareCustomOutfit(o.id.clone())),
                         ("Refresh", HitAction::RefreshCustomOutfitThumb(o.id.clone())),
                         ("Update", HitAction::UpdateCustomOutfit(o.id.clone())),
                         ("Rename", HitAction::RenameCustomOutfitPrompt(o.id.clone())),

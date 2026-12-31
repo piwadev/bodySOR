@@ -150,6 +150,10 @@ pub struct Settings {
     pub preview_camera: bool,
     /// Keep the last worn outfit on, putting it back if the game changes it.
     pub force_outfit: bool,
+    /// Play a brief undress/dress animation when changing outfits (skipped when unsafe).
+    pub dress_animation: bool,
+    /// Optional HTTPS endpoint URL for 12-character online share codes.
+    pub share_backend_url: String,
     pub accent_red_intensity: f32,
 }
 
@@ -163,6 +167,8 @@ impl Default for Settings {
             free_mode: false,
             preview_camera: true,
             force_outfit: false,
+            dress_animation: true,
+            share_backend_url: String::new(),
             accent_red_intensity: 1.0,
         }
     }
@@ -218,6 +224,10 @@ pub struct BodySorState {
     pub owned_items: BTreeSet<u32>,
     pub acquired_order: Vec<u32>,
     pub owned_outfits: BTreeSet<String>,
+    /// Item IDs confirmed committed into GTA VI's in-game wardrobe inventory.
+    pub synced_wardrobe_items: BTreeSet<u32>,
+    /// Item IDs that failed or had no in-game wardrobe slot, with the reason.
+    pub failed_wardrobe_items: BTreeMap<u32, String>,
     pub active_character: CharacterId,
     pub profiles: BTreeMap<String, CharacterProfile>,
     pub settings: Settings,
@@ -240,6 +250,8 @@ impl BodySorState {
             owned_items: owned,
             acquired_order,
             owned_outfits: BTreeSet::new(),
+            synced_wardrobe_items: BTreeSet::new(),
+            failed_wardrobe_items: BTreeMap::new(),
             active_character: CharacterId::Jason,
             profiles,
             settings: Settings::default(),

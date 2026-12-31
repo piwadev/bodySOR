@@ -30,6 +30,18 @@ use super::metaped::{
     BASE_BOTTOMS, BASE_TOPS, BODY_LOWERS, BODY_UPPERS, MetaPed, TAKE_OFF_NATIVE, WEAR_NATIVE, Worn,
 };
 use super::pose_morphs::{self, MorphTargets};
+use super::wallet::Wallet;
+
+/// Minimum interval between GTA VI wardrobe inventory commits (Kerosene: <600 ms crashes).
+const WARDROBE_SYNC_PACE: Duration = Duration::from_millis(650);
+/// Maximum clothing items committed per wardrobe transaction.
+const WARDROBE_SYNC_BATCH: usize = 10;
+/// Reserve slots at the top of GTA VI's ~5,700 shared pool so story rewards never overflow.
+const WARDROBE_POOL_HEADROOM: u32 = 32;
+/// Verified GTA VI 1.0.2.1 task/safety native hashes.
+const IS_PED_RAGDOLL: u64 = 0xA7E3_A4AA_B81B_1688;
+const TASK_STAND_STILL: u64 = 0x126C_E6A6_6E64_1EC1;
+const CLEAR_PED_TASKS: u64 = 0xE950_0D32_1E10_C3ED;
 
 /// Maximum time to wait for GTA VI to stream a MetaPed piece before failing cleanly.
 const STREAM_TIMEOUT: Duration = Duration::from_secs(6);
@@ -123,8 +135,12 @@ pub enum BridgeCmd {
         item_hash: u32,
         replace_hashes: Vec<u32>,
     },
-    /// Permanently equip a full outfit of item hashes.
-    EquipOutfit { id: u64, items: Vec<u32> },
+    /// Permanently equip a full outfit of item hashes (optionally with staged undress/dress sequence).
+    EquipOutfit { id: u64, items: Vec<u32>, animate: bool },
+    /// Queue owned clothing item hashes for paced in-game wardrobe sync.
+    QueueWardrobeSync { items: Vec<u32> },
+    /// Clear any pending in-game wardrobe sync queue.
+    ClearWardrobeSync,
     /// Load a saved appearance, skipping unavailable pieces and continuing.
     AutoLoadOutfit { id: u64, items: Vec<u32> },
     /// Remove a worn item from the live ped (refuses base body items).
@@ -183,6 +199,8 @@ pub enum BridgeResultKind {
     EquipOutfit(Vec<u32>),
     RemoveItem(u32),
     ToggleOutfit { stripped: bool },
+    /// One paced batch of in-game wardrobe commits finished.
+    WardrobeSyncBatch { added: Vec<u32>, no_slot: Vec<u32> },
 }
 
 #[derive(Clone, Debug)]
@@ -198,8 +216,17 @@ pub struct LiveGameSnapshot {
     pub outfit_stripped: bool,
     pub leaked_assets_released: u64,
     pub last_error: Option<String>,
-    /// In a vehicle, swimming, in combat, or a cutscene: do not re-dress.
+    /// In a vehicle, swimming, in combat, a cutscene, or ragdoll: do not re-dress or animate.
     pub unsafe_moment: bool,
+    /// Whether GTA VI 1.0.2.1's in-game wardrobe transaction route passed signature checks.
+    pub wardrobe_sync_supported: bool,
+    /// Current used/max slots in GTA VI's shared ~5,700 clothing/inventory pool.
+    pub wardrobe_pool_used: u32,
+    pub wardrobe_pool_most: u32,
+    /// Pending items waiting in the paced wardrobe sync queue.
+    pub wardrobe_pending_count: usize,
+    /// Human-readable status of the last wardrobe sync step.
+    pub wardrobe_last_status: String,
 }
 
 impl Default for LiveGameSnapshot {
@@ -215,6 +242,11 @@ impl Default for LiveGameSnapshot {
             preview_active: false,
             outfit_stripped: false,
             unsafe_moment: false,
+            wardrobe_sync_supported: false,
+            wardrobe_pool_used: 0,
+            wardrobe_pool_most: 0,
+            wardrobe_pending_count: 0,
+            wardrobe_last_status: String::new(),
             leaked_assets_released: 0,
             last_error: None,
         }
@@ -247,6 +279,17 @@ struct CommitBackup {
     removed_preview: bool,
 }
 
+/// Staged undress -> midpoint swap -> put-on sequence for outfit changes.
+struct DressSequence {
+    id: u64,
+    target_items: Vec<u32>,
+    to_strip: Vec<u32>,
+    strip_index: usize,
+    started_at: Instant,
+    last_step_at: Instant,
+    swapped: bool,
+}
+
 struct BridgeState {
     queue: VecDeque<BridgeCmd>,
     results: VecDeque<BridgeResult>,
@@ -265,6 +308,9 @@ struct BridgeState {
     natural_size: [f32; 3],
     last_who: i64,
     next_id: u64,
+    wardrobe_queue: VecDeque<u32>,
+    last_wardrobe_commit: Option<Instant>,
+    dress_seq: Option<DressSequence>,
 }
 
 static BRIDGE: Mutex<BridgeState> = Mutex::new(BridgeState {
@@ -281,6 +327,11 @@ static BRIDGE: Mutex<BridgeState> = Mutex::new(BridgeState {
         preview_active: false,
         outfit_stripped: false,
         unsafe_moment: false,
+        wardrobe_sync_supported: false,
+        wardrobe_pool_used: 0,
+        wardrobe_pool_most: 0,
+        wardrobe_pending_count: 0,
+        wardrobe_last_status: String::new(),
         leaked_assets_released: 0,
         last_error: None,
     },
@@ -316,6 +367,9 @@ static BRIDGE: Mutex<BridgeState> = Mutex::new(BridgeState {
     natural_size: [1.0, 0.942, 1.0],
     last_who: -1,
     next_id: 1,
+    wardrobe_queue: VecDeque::new(),
+    last_wardrobe_commit: None,
+    dress_seq: None,
 });
 
 pub fn next_cmd_id() -> u64 {
@@ -414,7 +468,7 @@ fn commit_kind(c: &BridgeCmd) -> Option<(u64, BridgeResultKind)> {
         BridgeCmd::EquipItem { id, item_hash, .. } => {
             Some((*id, BridgeResultKind::EquipItem(*item_hash)))
         }
-        BridgeCmd::EquipOutfit { id, items } => {
+        BridgeCmd::EquipOutfit { id, items, .. } => {
             Some((*id, BridgeResultKind::EquipOutfit(items.clone())))
         }
         _ => None,
@@ -528,7 +582,8 @@ pub unsafe fn script_tick<F, S>(
             let swim = yes(0xED6A_4B3D_621C_D89C, &[ped_ref[0], ped_ref[1]]);
             let combat = yes(0x9959_D871_B7A6_0E03, &[ped_ref[0], ped_ref[1], 0, 0]);
             let cut = yes(0x5729_0336_25ED_A6F2, &[]);
-            b.snapshot.unsafe_moment = veh || swim || combat || cut;
+            let ragdoll = yes(IS_PED_RAGDOLL, &[ped_ref[0], ped_ref[1]]);
+            b.snapshot.unsafe_moment = veh || swim || combat || cut || ragdoll;
         }
     }
 
@@ -592,6 +647,125 @@ pub unsafe fn script_tick<F, S>(
         }
     }
 
+    // 2b. Advance any active staged undress/dress outfit change sequence.
+    if let Some(mut seq) = b.dress_seq.take() {
+        let elapsed = seq.started_at.elapsed();
+        if b.snapshot.unsafe_moment || ped_ref[0] == 0 || elapsed >= Duration::from_millis(1400) {
+            // Unsafe moment or hard timeout: abort cleanly and finish equipping immediately.
+            if ped_ref[0] != 0 {
+                let _ = call_native(CLEAR_PED_TASKS, &[ped_ref[0], ped_ref[1], 1, 1]);
+            }
+            if !seq.swapped {
+                start_wear_job(&mut b, mp.as_ref(), ped_ref, seq.id, seq.target_items, Vec::new(), false, true, &mut call_native);
+            }
+        } else if !seq.swapped {
+            if seq.strip_index < seq.to_strip.len() && seq.last_step_at.elapsed() >= Duration::from_millis(75) {
+                let h = seq.to_strip[seq.strip_index];
+                seq.strip_index += 1;
+                seq.last_step_at = Instant::now();
+                if !is_protected_body_item(h) {
+                    let _ = call_native(TAKE_OFF_NATIVE, &args_take_off_native(ped_ref, h));
+                    if let Some(ref mp) = mp && let Ok(pp) = unsafe { mp.resolve(ped_ref) } {
+                        let _ = unsafe { mp.remove_item(pp, h) };
+                    }
+                }
+                b.dress_seq = Some(seq);
+            } else if seq.strip_index >= seq.to_strip.len() && elapsed >= Duration::from_millis(340) {
+                // Midpoint reached: start putting on the new outfit.
+                seq.swapped = true;
+                seq.last_step_at = Instant::now();
+                let id = seq.id;
+                let items = seq.target_items.clone();
+                b.dress_seq = Some(seq);
+                start_wear_job(&mut b, mp.as_ref(), ped_ref, id, items, Vec::new(), false, true, &mut call_native);
+            } else {
+                b.dress_seq = Some(seq);
+            }
+        } else if b.pending.is_none() && seq.last_step_at.elapsed() >= Duration::from_millis(240) {
+            let _ = call_native(CLEAR_PED_TASKS, &[ped_ref[0], ped_ref[1], 1, 1]);
+        } else {
+            b.dress_seq = Some(seq);
+        }
+    }
+
+    // 2c. Paced in-game wardrobe sync (>= 650 ms between commits, respects ~5,700 pool headroom).
+    {
+        let pace_ok = b.last_wardrobe_commit.is_none_or(|t| t.elapsed() >= WARDROBE_SYNC_PACE);
+        if ped_ref[0] != 0 && pace_ok {
+            match Wallet::checked(base, size) {
+                Ok(wallet) => {
+                    b.snapshot.wardrobe_sync_supported = true;
+                    if let Some(pool) = wallet.clothing_room() {
+                        b.snapshot.wardrobe_pool_used = pool.used;
+                        b.snapshot.wardrobe_pool_most = pool.most;
+                    }
+                    if !b.wardrobe_queue.is_empty() {
+                        let near_full = b.snapshot.wardrobe_pool_most > 0
+                            && b.snapshot.wardrobe_pool_used.saturating_add(WARDROBE_POOL_HEADROOM)
+                                >= b.snapshot.wardrobe_pool_most;
+                        if near_full {
+                            b.snapshot.wardrobe_last_status = format!("Paused: in-game pool near cap ({}/{})", b.snapshot.wardrobe_pool_used, b.snapshot.wardrobe_pool_most);
+                            b.last_wardrobe_commit = Some(Instant::now());
+                        } else if let Ok(entity) = unsafe { wallet.player_entity() } {
+                            let mut batch = Vec::with_capacity(WARDROBE_SYNC_BATCH);
+                            for _ in 0..WARDROBE_SYNC_BATCH {
+                                if let Some(h) = b.wardrobe_queue.pop_front() {
+                                    batch.push(h);
+                                } else {
+                                    break;
+                                }
+                            }
+                            let commit = unsafe { wallet.add_wardrobe_items(entity, &batch, true) };
+                            b.last_wardrobe_commit = Some(Instant::now());
+                            if commit.not_ready {
+                                for &h in batch.iter().rev() {
+                                    b.wardrobe_queue.push_front(h);
+                                }
+                                b.snapshot.wardrobe_last_status = "Waiting for game inventory to finish loading".into();
+                            } else if let Some(err) = commit.error {
+                                for &h in batch.iter().rev() {
+                                    b.wardrobe_queue.push_front(h);
+                                }
+                                diag_log(format!("wardrobe_sync: {err}"));
+                                b.snapshot.wardrobe_last_status = err;
+                            } else {
+                                if let Some(pool) = wallet.clothing_room() {
+                                    b.snapshot.wardrobe_pool_used = pool.used;
+                                    b.snapshot.wardrobe_pool_most = pool.most;
+                                }
+                                diag_log(format!(
+                                    "wardrobe_sync: +{} synced, {} no-slot ({} pending)",
+                                    commit.added.len(),
+                                    commit.no_slot.len(),
+                                    b.wardrobe_queue.len()
+                                ));
+                                b.snapshot.wardrobe_last_status = if b.wardrobe_queue.is_empty() {
+                                    "Up to date".into()
+                                } else {
+                                    format!("Syncing ({} pending)...", b.wardrobe_queue.len())
+                                };
+                                b.results.push_back(BridgeResult {
+                                    id: 0,
+                                    ok: true,
+                                    message: format!("Synced {} items", commit.added.len()),
+                                    kind: BridgeResultKind::WardrobeSyncBatch {
+                                        added: commit.added,
+                                        no_slot: commit.no_slot,
+                                    },
+                                });
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    b.snapshot.wardrobe_sync_supported = false;
+                    b.snapshot.wardrobe_last_status = "Unavailable on this game build".into();
+                    b.last_wardrobe_commit = Some(Instant::now());
+                }
+            }
+        }
+        b.snapshot.wardrobe_pending_count = b.wardrobe_queue.len();
+    }
     // 3. Advance any in-flight asynchronous MetaPed streaming/equip/restore job.
     if let Some(mut pending) = b.pending.take() {
         if let Some(ref mp) = mp {
@@ -1050,18 +1224,54 @@ pub unsafe fn script_tick<F, S>(
                     &mut call_native,
                 );
             }
-            BridgeCmd::EquipOutfit { id, items } => {
-                start_wear_job(
-                    &mut b,
-                    mp.as_ref(),
-                    ped_ref,
-                    id,
-                    items,
-                    Vec::new(),
-                    false,
-                    true,
-                    &mut call_native,
-                );
+            BridgeCmd::EquipOutfit { id, items, animate } => {
+                if animate && !b.snapshot.unsafe_moment && ped_ref[0] != 0 {
+                    let to_strip: Vec<u32> = mp
+                        .as_ref()
+                        .and_then(|m| unsafe { m.resolve(ped_ref) }.ok().and_then(|pp| unsafe { m.meta(pp) }.ok()))
+                        .and_then(|meta| MetaPed::worn(meta).ok())
+                        .map(|worn| {
+                            worn.into_iter()
+                                .filter(|w| !is_protected_body_item(w.item) && !is_protected_category(w.category))
+                                .map(|w| w.item)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let _ = call_native(TASK_STAND_STILL, &[ped_ref[0], ped_ref[1], 950]);
+                    b.dress_seq = Some(DressSequence {
+                        id,
+                        target_items: items,
+                        to_strip,
+                        strip_index: 0,
+                        started_at: Instant::now(),
+                        last_step_at: Instant::now(),
+                        swapped: false,
+                    });
+                } else {
+                    start_wear_job(
+                        &mut b,
+                        mp.as_ref(),
+                        ped_ref,
+                        id,
+                        items,
+                        Vec::new(),
+                        false,
+                        true,
+                        &mut call_native,
+                    );
+                }
+            }
+            BridgeCmd::QueueWardrobeSync { items } => {
+                for h in items {
+                    if !is_protected_body_item(h) && !b.wardrobe_queue.contains(&h) {
+                        b.wardrobe_queue.push_back(h);
+                    }
+                }
+                b.snapshot.wardrobe_pending_count = b.wardrobe_queue.len();
+            }
+            BridgeCmd::ClearWardrobeSync => {
+                b.wardrobe_queue.clear();
+                b.snapshot.wardrobe_pending_count = 0;
             }
         }
     }

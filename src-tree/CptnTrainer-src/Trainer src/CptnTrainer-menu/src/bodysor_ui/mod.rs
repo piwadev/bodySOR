@@ -1,6 +1,7 @@
 //! bodySOR Appearance Studio - Modular Antialiased UI & Input Engine.
 
 pub mod actions;
+pub mod clipboard;
 pub mod focus;
 pub mod pages_catalog;
 pub mod pages_sliders;
@@ -90,6 +91,12 @@ pub struct BodySorStudio {
     pub force_next_check: Option<Instant>,
     pub force_backoff_ms: u64,
     pub force_mismatch: u8,
+    pub wardrobe_sync_supported: bool,
+    pub wardrobe_pool_used: u32,
+    pub wardrobe_pool_most: u32,
+    pub wardrobe_pending_count: usize,
+    pub wardrobe_last_status: String,
+    pub wardrobe_initial_queued: bool,
     pub startup_note: Option<String>,
     pub category_anchor: (i32, i32, i32),
     pub item_cursor: usize,
@@ -207,6 +214,12 @@ impl BodySorStudio {
             force_next_check: None,
             force_backoff_ms: 1500,
             force_mismatch: 0,
+            wardrobe_sync_supported: false,
+            wardrobe_pool_used: 0,
+            wardrobe_pool_most: 0,
+            wardrobe_pending_count: 0,
+            wardrobe_last_status: String::new(),
+            wardrobe_initial_queued: false,
             startup_note: unclean,
             category_anchor: (0, 0, 0),
             item_cursor: 0,
@@ -413,6 +426,15 @@ impl BodySorStudio {
                 self.pose_morphs_ready = snap.pose_morphs_ready;
                 self.live_worn_count = snap.worn_hashes.len();
                 self.outfit_stripped = snap.outfit_stripped;
+                self.wardrobe_sync_supported = snap.wardrobe_sync_supported;
+                self.wardrobe_pool_used = snap.wardrobe_pool_used;
+                self.wardrobe_pool_most = snap.wardrobe_pool_most;
+                self.wardrobe_pending_count = snap.wardrobe_pending_count;
+                self.wardrobe_last_status = snap.wardrobe_last_status.clone();
+                if snap.game_connected && !self.wardrobe_initial_queued {
+                    self.wardrobe_initial_queued = true;
+                    self.queue_unsynced_wardrobe_items();
+                }
 
                 // Only auto-load once a known character (Jason or Lucia) is confirmed.
                 // If the first snapshot had an unknown character, keep waiting until known.
@@ -709,6 +731,7 @@ impl BodySorStudio {
                 | ModalKind::AdminPinEntry
                 | ModalKind::AdminSetPin
                 | ModalKind::AdminEditPrice(_)
+                | ModalKind::ImportOutfitCode
         );
         let typing_active = typing_modal || self.search_focused;
         knobs::set_typing(typing_active);
@@ -736,6 +759,15 @@ impl BodySorStudio {
                 return;
             }
             let shift_held = crate::poll::down(0x10);
+            let ctrl_held = crate::poll::down(0x11);
+            if typing_modal && ctrl_held && crate::poll::down(0x56) && !self.keys_prev[0x56] {
+                if let Some(clip) = clipboard::paste_text() {
+                    self.text_buf = clip;
+                    self.version = self.version.wrapping_add(1);
+                }
+                self.snapshot_keys();
+                return;
+            }
             let bs_fire = self.key_edge_or_repeat(0x08, now);
             if bs_fire {
                 let target = if typing_modal {
@@ -1296,8 +1328,9 @@ impl BodySorStudio {
         let mx = self.last_mouse.0;
         let my = self.last_mouse.1;
         fill_rect(cv, px, py, pw, ph, MODAL_SCRIM);
-        let mw = sc(390.0, s).min(pw - sc(32.0, s));
-        let mh = sc(188.0, s);
+        let is_import = matches!(self.modal, ModalKind::ImportOutfitCode);
+        let mw = sc(if is_import { 460.0 } else { 390.0 }, s).min(pw - sc(32.0, s));
+        let mh = sc(if is_import { 276.0 } else { 188.0 }, s);
         let x = px + (pw - mw) / 2;
         let y = py + (ph - mh) / 2;
         fill_round(cv, x, y, mw, mh, sc(16.0, s) as f32, BG_PANEL);
@@ -1390,6 +1423,12 @@ impl BodySorStudio {
                 true,
                 "Update",
             ),
+            ModalKind::ImportOutfitCode => (
+                "Import outfit code".to_string(),
+                "Paste a BSOR1- offline code or a 12-character share code:".to_string(),
+                true,
+                "Import",
+            ),
             ModalKind::None => return,
         };
 
@@ -1417,8 +1456,10 @@ impl BodySorStudio {
         if has_input {
             let iy = y + sc(70.0, s);
             let ih = sc(32.0, s);
-            fill_round(cv, x + pad, iy, mw - pad * 2, ih, sc(8.0, s) as f32, BG_SURFACE);
-            stroke_round(cv, x + pad, iy, mw - pad * 2, ih, sc(8.0, s) as f32, 1.0, [255, 255, 255, 28]);
+            let paste_w = if is_import { sc(68.0, s) } else { 0 };
+            let iw = mw - pad * 2 - if is_import { paste_w + sc(8.0, s) } else { 0 };
+            fill_round(cv, x + pad, iy, iw, ih, sc(8.0, s) as f32, BG_SURFACE);
+            stroke_round(cv, x + pad, iy, iw, ih, sc(8.0, s) as f32, 1.0, [255, 255, 255, 28]);
             let disp = if matches!(
                 self.modal,
                 ModalKind::AdminPinEntry | ModalKind::AdminSetPin
@@ -1427,13 +1468,48 @@ impl BodySorStudio {
             } else {
                 self.text_buf.clone()
             };
-            cv.text(
-                &fonts.body,
-                x + pad + sc(8.0, s),
-                iy + sc(7.0, s),
-                &format!("{disp}_"),
-                TEXT_PRI,
-            );
+            draw_text_clipped(cv, &fonts.body, x + pad + sc(10.0, s), baseline_center(iy, ih, &fonts.body), iw - sc(20.0, s), &format!("{disp}_"), TEXT_PRI);
+            if is_import {
+                let px_btn = x + pad + iw + sc(8.0, s);
+                draw_quiet_button(
+                    cv, &mut self.hits, &fonts.small,
+                    px_btn, iy, paste_w, ih, "Paste",
+                    mx >= px_btn && mx < px_btn + paste_w && my >= iy && my < iy + ih,
+                    TEXT_PRI, HitAction::PasteModalText,
+                );
+                // Live decoded preview box (owned vs missing pieces before applying)
+                let box_y = iy + ih + sc(12.0, s);
+                let box_h = sc(86.0, s);
+                fill_round(cv, x + pad, box_y, mw - pad * 2, box_h, sc(10.0, s) as f32, BG_SURFACE);
+                stroke_round(cv, x + pad, box_y, mw - pad * 2, box_h, sc(10.0, s) as f32, 1.0, HAIRLINE);
+                let backend = bodysor_core::share::UnconfiguredBackend;
+                match bodysor_core::share::parse_any_code(&self.text_buf, &backend) {
+                    Ok(payload) => {
+                        let total = payload.items.len();
+                        let owned_n = payload.items.iter().filter(|id| self.state.owned_items.contains(id)).count();
+                        let missing_n = total.saturating_sub(owned_n);
+                        let missing_cost: u64 = payload.items.iter().filter(|id| !self.state.owned_items.contains(id)).filter_map(|id| self.catalog.get(*id)).map(|i| u64::from(i.base_price)).sum();
+                        let head = format!("{}  ·  {}", payload.name, payload.character.display_name());
+                        draw_text_clipped(cv, &fonts.heading, x + pad + sc(12.0, s), box_y + sc(12.0, s), mw - pad * 2 - sc(24.0, s), &head, TEXT_PRI);
+                        let status = if missing_n == 0 {
+                            format!("All {total} pieces owned — ready to preview or import.")
+                        } else {
+                            format!("{owned_n}/{total} pieces owned  ·  {missing_n} missing (${missing_cost})")
+                        };
+                        let col = if missing_n == 0 { GREEN } else { AMBER };
+                        draw_text_clipped(cv, &fonts.small, x + pad + sc(12.0, s), box_y + sc(38.0, s), mw - pad * 2 - sc(24.0, s), &status, col);
+                        draw_text_clipped(cv, &fonts.small, x + pad + sc(12.0, s), box_y + sc(58.0, s), mw - pad * 2 - sc(24.0, s), "Preview tries the outfit live on your character before saving.", TEXT_MUTED);
+                    }
+                    Err(err) => {
+                        let msg = if self.text_buf.trim().is_empty() {
+                            "Paste an outfit code to preview its name, character, and owned pieces.".to_string()
+                        } else {
+                            err.user_message()
+                        };
+                        draw_text_clipped(cv, &fonts.small, x + pad + sc(12.0, s), box_y + sc(34.0, s), mw - pad * 2 - sc(24.0, s), &msg, TEXT_SEC);
+                    }
+                }
+            }
         }
 
         let bw = sc(110.0, s);
@@ -1441,6 +1517,16 @@ impl BodySorStudio {
         let by = y + mh - pad - bh;
         let cx = x + mw - pad - bw;
         let cancel_x = cx - bw - sc(8.0, s);
+        if is_import {
+            let pv_w = sc(96.0, s);
+            let pv_x = x + pad;
+            draw_quiet_button(
+                cv, &mut self.hits, &fonts.small,
+                pv_x, by, pv_w, bh, "Preview",
+                mx >= pv_x && mx < pv_x + pv_w && my >= by && my < by + bh,
+                TEXT_PRI, HitAction::PreviewImportedOutfit,
+            );
+        }
         draw_button(
             cv,
             &mut self.hits,

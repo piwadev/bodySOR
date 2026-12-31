@@ -91,6 +91,16 @@ const SLOT_SIZE: usize = 0x38;
 const QUERY_OFF: usize = 0x198;
 /// The reason the title files a cash credit under.
 const PAY_REASON: u32 = 0xBC94_03C8;
+/// `joaat("default")` — quiet inventory reason that avoids spamming `+ item` HUD popups.
+const QUIET_REASON: u32 = 0xE4DF_46D5;
+/// Kerosene 1.0.2.1 shared clothing/inventory pool (~5,700 slots).
+const CLOTHING_POOL_RVA: usize = 0x07ED_55E0;
+const CLOTHING_POOL_LOADS_RVA: usize = 0x02EB_B1D4;
+const CLOTHING_POOL_LOADS_SIG: &[u8] = &[0x48, 0x8B, 0x0D, 0x05, 0xA4, 0x01, 0x05];
+const CLOTHING_POOL_COUNTS_RVA: usize = 0x02EB_B20D;
+const CLOTHING_POOL_COUNTS_SIG: &[u8] = &[
+    0xF0, 0x4C, 0x0F, 0xB1, 0x59, 0x20, 0x75, 0xD4, 0xF0, 0xFF, 0x41, 0x10,
+];
 
 /// The currency hash of the bank bucket (VISE's PATHSET_PLAYER_CURRENCY_BANK).
 pub const BANK_BUCKET: u32 = 0x545A_A73A;
@@ -227,6 +237,22 @@ pub enum Deposit {
     NotReady,
     Refused,
     Full,
+}
+
+/// Live occupancy of GTA VI's shared ~5,700-slot inventory/wardrobe pool.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ClothingPool {
+    pub used: u32,
+    pub most: u32,
+}
+
+/// Outcome of committing a batch of clothing item hashes to GTA VI's in-game wardrobe.
+#[derive(Debug, Default)]
+pub struct WardrobeCommit {
+    pub added: Vec<u32>,
+    pub no_slot: Vec<u32>,
+    pub not_ready: bool,
+    pub error: Option<String>,
 }
 
 /// The checked image and the routines Kerosene's research gives for it.
@@ -536,6 +562,177 @@ impl Wallet {
             return Ok(Deposit::Full);
         }
         Ok(Deposit::Refused)
+    }
+    /// Reads the shared ~5,700-slot clothing/inventory pool counter (signature-verified on 1.0.2.1).
+    pub fn clothing_room(&self) -> Option<ClothingPool> {
+        let loads_ok = mem::read_vec(self.base + CLOTHING_POOL_LOADS_RVA, CLOTHING_POOL_LOADS_SIG.len())
+            .is_some_and(|b| b == CLOTHING_POOL_LOADS_SIG);
+        let counts_ok = mem::read_vec(self.base + CLOTHING_POOL_COUNTS_RVA, CLOTHING_POOL_COUNTS_SIG.len())
+            .is_some_and(|b| b == CLOTHING_POOL_COUNTS_SIG);
+        if !loads_ok || !counts_ok {
+            return None;
+        }
+        let pool = mem::read_u64(self.base + CLOTHING_POOL_RVA)? as usize;
+        if !mem::plausible_ptr(pool) {
+            return None;
+        }
+        let most = mem::read_u32(pool + 0x0C)?;
+        let used = mem::read_u32(pool + 0x10)?;
+        if most == 0 || most > 100_000 || used > most.saturating_add(64) {
+            return None;
+        }
+        Some(ClothingPool { used, most })
+    }
+
+    /// Commits a batch of clothing/item hashes into the player's in-game wardrobe inventory
+    /// via GTA VI 1.0.2.1's own transaction pipeline (Kerosene `addItems`).
+    ///
+    /// Callers MUST pace calls by >= 600 ms and check `clothing_room()` headroom before calling.
+    ///
+    /// # Safety
+    /// Must run on the title's script thread with a valid `entity` from `player_entity()`.
+    pub unsafe fn add_wardrobe_items(&self, entity: usize, items: &[u32], quiet: bool) -> WardrobeCommit {
+        let mut out = WardrobeCommit::default();
+        if items.is_empty() {
+            return out;
+        }
+        let (Some(id), Some(storage), Some(query_u64)) = (
+            mem::read_u32(entity + 0x0C),
+            mem::read_u64(entity + 0x10),
+            mem::read_u64(entity + QUERY_OFF),
+        ) else {
+            out.error = Some("Inventory pointer unreadable".into());
+            return out;
+        };
+        let query = query_u64 as usize;
+        if !mem::plausible_ptr(query) {
+            out.not_ready = true;
+            return out;
+        }
+        if unsafe { super::vehguard::guarded4(self.base + READY_RVA, u64::from(id), storage, 0, 0) } == 0 {
+            out.not_ready = true;
+            return out;
+        }
+        let Some(none) = mem::read_u32(self.base + NO_TRANSACTION_RVA) else {
+            out.error = Some("Transaction sentinel unreadable".into());
+            return out;
+        };
+        let mut id16 = ItemId([0; 16]);
+        if !mem::read(self.base + NO_ITEM_ID_RVA, &mut id16.0) {
+            out.error = Some("Item ID sentinel unreadable".into());
+            return out;
+        }
+        let reason = if quiet { QUIET_REASON } else { PAY_REASON };
+        let mut transaction = none;
+        let mut tx = unsafe {
+            super::vehguard::guarded4(self.base + NEW_TRANSACTION_RVA, query as u64, u64::from(reason), 0, 0)
+        } as usize;
+        if !mem::plausible_ptr(tx) {
+            out.error = Some("Game refused to open wardrobe transaction".into());
+            return out;
+        }
+
+        let mut queued: Vec<u32> = Vec::with_capacity(items.len());
+        for &item_hash in items {
+            let mut slots = SlotList {
+                capacity: 4,
+                count: 0,
+                data: std::ptr::null_mut(),
+                own: [0; 4 * SLOT_SIZE],
+            };
+            slots.data = slots.own.as_mut_ptr();
+            let found = unsafe {
+                super::vehguard::guarded6(
+                    self.base + FIND_SLOTS_RVA,
+                    query as u64,
+                    u64::from(item_hash),
+                    1,
+                    std::ptr::from_mut::<SlotList>(&mut slots) as u64,
+                    0,
+                    0,
+                )
+            } != 0;
+            let mut chosen_slot: Option<(usize, u32)> = None;
+            if found && !slots.data.is_null() {
+                for k in 0..slots.count.min(8) {
+                    let slot = slots.data.wrapping_add(k as usize * SLOT_SIZE) as usize;
+                    let slot_id = mem::read_u32(slot + 0x30).unwrap_or(0);
+                    let occupied = mem::read_u64(slot).unwrap_or(0) != 0
+                        && mem::read_u64(slot + 8).unwrap_or(0) != 0;
+                    if slot_id != 0 && occupied {
+                        chosen_slot = Some((slot, slot_id));
+                        break;
+                    }
+                }
+            }
+            if let Some((slot, slot_id)) = chosen_slot {
+                let mut change = Change([0; 0x200]);
+                unsafe {
+                    super::vehguard::guarded10(
+                        self.base + MAKE_CHANGE_RVA,
+                        change.0.as_mut_ptr() as u64,
+                        u64::from(item_hash),
+                        1,
+                        slot as u64,
+                        [
+                            u64::from(slot_id),
+                            0,
+                            u64::from(reason),
+                            id16.0.as_ptr() as u64,
+                            0,
+                            1,
+                        ],
+                    );
+                    super::vehguard::guarded4(
+                        self.base + ADD_CHANGE_RVA,
+                        tx as u64,
+                        change.0.as_mut_ptr() as u64,
+                        0,
+                        0,
+                    );
+                    super::vehguard::guarded4(
+                        self.base + FREE_CHANGE_RVA,
+                        change.0.as_mut_ptr() as u64,
+                        0,
+                        0,
+                        0,
+                    );
+                }
+                queued.push(item_hash);
+            } else {
+                out.no_slot.push(item_hash);
+            }
+            if !slots.data.is_null() && slots.data != slots.own.as_mut_ptr() {
+                unsafe {
+                    super::vehguard::guarded4(self.base + FREE_RVA, slots.data as u64, 0, 0, 0);
+                }
+            }
+        }
+
+        let changes = mem::read_u32(tx + TX_CHANGES_OFF).unwrap_or(0);
+        if changes != 0 {
+            unsafe {
+                super::vehguard::guarded4(
+                    self.base + COMMIT_RVA,
+                    query as u64,
+                    std::ptr::from_mut::<u32>(&mut transaction) as u64,
+                    std::ptr::from_mut::<usize>(&mut tx) as u64,
+                    0,
+                );
+            }
+            if transaction != none {
+                out.added = queued;
+            } else {
+                out.error = Some("In-game wardrobe commit returned no transaction id".into());
+            }
+        } else if let Some(vtable) = mem::read_u64(tx)
+            && vtable > 0x10000
+            && let Some(delete) = mem::read_u64(vtable as usize + 0x18)
+            && delete > 0x10000
+        {
+            unsafe { super::vehguard::guarded4(delete as usize, tx as u64, 1, 0, 0) };
+        }
+        out
     }
 }
 
