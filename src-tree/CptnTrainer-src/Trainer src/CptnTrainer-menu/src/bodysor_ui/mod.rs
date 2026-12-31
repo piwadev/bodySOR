@@ -2,6 +2,7 @@
 
 pub mod actions;
 pub mod clipboard;
+pub mod item_thumbs;
 pub mod share_http;
 pub mod focus;
 pub mod pages_catalog;
@@ -177,6 +178,11 @@ pub struct BodySorStudio {
     pub keyboard_focus_visible: bool,
     pub controller_mode: bool,
     pub pad_stick_prev: u16,
+    pub item_thumbs: item_thumbs::ItemThumbCache,
+    pub pressed_hit: Option<usize>,
+    pub smooth_scroll_px: f32,
+    pub smooth_scroll_target: f32,
+    pub smooth_scroll_last: Option<Instant>,
     pub last_panel_x1: i32,
     pub open_key_was_down: bool,
     pub report_key_was_down: bool,
@@ -300,6 +306,11 @@ impl BodySorStudio {
             keyboard_focus_visible: false,
             controller_mode: false,
             pad_stick_prev: 0,
+            item_thumbs: item_thumbs::ItemThumbCache::default(),
+            pressed_hit: None,
+            smooth_scroll_px: 0.0,
+            smooth_scroll_target: 0.0,
+            smooth_scroll_last: None,
             last_panel_x1: 860,
             open_key_was_down: false,
             report_key_was_down: false,
@@ -425,6 +436,21 @@ impl BodySorStudio {
                 true,
             );
         }
+
+        if self.item_thumbs.poll_background() {
+            self.version = self.version.wrapping_add(1);
+        }
+        // Smooth pixel-based scroll easing (<= 120 ms settle, never blocks input)
+        let diff = self.smooth_scroll_target - self.smooth_scroll_px;
+        if diff.abs() > 0.35 {
+            let dt = self.smooth_scroll_last.map_or(0.016, |t| now.duration_since(t).as_secs_f32().clamp(0.001, 0.05));
+            let alpha = 1.0 - (-dt * 26.0).exp();
+            self.smooth_scroll_px += diff * alpha;
+            self.version = self.version.wrapping_add(1);
+        } else if diff != 0.0 {
+            self.smooth_scroll_px = self.smooth_scroll_target;
+        }
+        self.smooth_scroll_last = Some(now);
 
         for res in share_http::drain_results() {
             match res {
@@ -726,12 +752,17 @@ impl BodySorStudio {
             let (mx, my) = self.last_mouse;
             if let Some(hi) = self.hits.iter().rposition(|h| h.contains(mx, my)) {
                 let act = self.hits[hi].action.clone();
+                self.pressed_hit = Some(hi);
                 self.focused_hit = Some(hi);
+                self.version = self.version.wrapping_add(1);
                 self.execute_hit(act);
                 self.snapshot_keys();
             }
         } else if !lmb && self.mouse_was_down {
             self.dragging_slider = None;
+            if self.pressed_hit.take().is_some() {
+                self.version = self.version.wrapping_add(1);
+            }
         }
         self.mouse_was_down = lmb;
 
@@ -751,6 +782,19 @@ impl BodySorStudio {
             self.rmb_last_pos = (mx, my);
         }
         self.rmb_was_down = on_title && rmb;
+
+        // Smooth pixel-based scroll momentum (~90 ms exponential settle, never blocks input).
+        let now_scroll = Instant::now();
+        let dt_s = self.smooth_scroll_last.map_or(0.016, |t| now_scroll.duration_since(t).as_secs_f32()).clamp(0.001, 0.05);
+        self.smooth_scroll_last = Some(now_scroll);
+        let scroll_diff = self.smooth_scroll_target - self.smooth_scroll_px;
+        if scroll_diff.abs() > 0.35 {
+            let alpha = 1.0 - (-dt_s * 24.0).exp();
+            self.smooth_scroll_px = self.smooth_scroll_px + scroll_diff * alpha;
+            self.version = self.version.wrapping_add(1);
+        } else if scroll_diff != 0.0 {
+            self.smooth_scroll_px = self.smooth_scroll_target;
+        }
 
         // Point #3: Wheel scrolling routed to active list, decoupled from cursor.
         let wheel = knobs::take_wheel();
@@ -1163,38 +1207,38 @@ impl BodySorStudio {
         let my = self.last_mouse.1;
 
         // Left-anchored studio panel so the character stands unobstructed on the right.
-        let margin = sc(24.0, s);
-        let panel_w = ((width as f32 * 0.42).round() as i32)
-            .clamp(sc(680.0, s), (width as i32 - margin * 2).max(sc(680.0, s)));
+        let margin = sc(22.0, s);
+        // Responsive width: sleek 43% at 1080p/1440p/4K, capped cleanly on ultrawide.
+        let max_w = sc(860.0, s).min((width as i32 - margin * 2).max(sc(660.0, s)));
+        let panel_w = ((width as f32 * 0.43).round() as i32).clamp(sc(660.0, s), max_w);
         let panel_h = (height as i32 - margin * 2).max(sc(520.0, s));
         let px = margin;
         let py = margin;
         let radius = sc(16.0, s) as f32;
 
-        // Soft shadow, then the panel itself.
-        for (k, a) in [(10.0, 10u8), (6.0, 16), (3.0, 24)] {
+        // Soft outer shadow, dark panel fill, and red neon glow border (game view stays clear!).
+        for (k, a) in [(12.0, 14u8), (7.0, 22), (3.0, 32)] {
             let e = sc(k, s);
             fill_round(&mut cv, px - e, py - e + sc(4.0, s), panel_w + e * 2, panel_h + e * 2, radius + e as f32, [0, 0, 0, a]);
         }
         fill_round(&mut cv, px, py, panel_w, panel_h, radius, BG_PANEL);
-        stroke_round(&mut cv, px, py, panel_w, panel_h, radius, 1.0, [255, 255, 255, 18]);
+        draw_neon_border(&mut cv, px, py, panel_w, panel_h, radius, s, true);
 
-        // Header
-        let hdr_h = sc(76.0, s);
-        let pad = sc(24.0, s);
+        // Header: red rounded 'b' logo badge + 'body' (white) + 'SOR' (crimson red)
+        let hdr_h = sc(68.0, s);
+        let pad = sc(22.0, s);
         let title_y = baseline_center(py, hdr_h, &fonts.title);
-        // Monogram: a thin ring with a short red stroke.
-        let mark = sc(28.0, s);
+        let mark = sc(30.0, s);
         let mx0 = px + pad;
         let my0 = py + (hdr_h - mark) / 2;
-        stroke_round(&mut cv, mx0, my0, mark, mark, mark as f32 / 2.0, 1.4 * s, [255, 255, 255, 70]);
-        cv.text(&fonts.heading, mx0 + sc(9.0, s), baseline_center(my0, mark, &fonts.heading), "b", TEXT_PRI);
+        fill_round(&mut cv, mx0, my0, mark, mark, sc(8.0, s) as f32, RED);
+        let b_w = fonts.heading.measure("b") as i32;
+        cv.text(&fonts.heading, mx0 + (mark - b_w) / 2, baseline_center(my0, mark, &fonts.heading), "b", TEXT_PRI);
         let wx = mx0 + mark + sc(12.0, s);
         cv.text(&fonts.title, wx, title_y, "body", TEXT_PRI);
         let bw = fonts.title.measure("body") as i32;
-        cv.text(&fonts.title, wx + bw, title_y, "SOR", TEXT_PRI);
+        cv.text(&fonts.title, wx + bw, title_y, "SOR", RED);
         let sor_w = fonts.title.measure("SOR") as i32;
-        fill_round(&mut cv, wx + bw, title_y + sc(5.0, s), sor_w, sc(2.0, s).max(2), 1.0, RED);
 
         let who = self.state.active_character.display_name();
         let bal = self.state.wallet_balance;
@@ -1246,13 +1290,12 @@ impl BodySorStudio {
             let active = self.tab == tab;
             let hov = mx >= rx0 && mx < rx0 + rw && my >= ty && my < ty + rh;
             if active {
-                fill_round(&mut cv, rx0, ty, rw, rh, sc(10.0, s) as f32, BG_SELECTED);
+                fill_round(&mut cv, rx0, ty, rw, rh, sc(10.0, s) as f32, [214, 34, 54, 46]);
+                draw_neon_border(&mut cv, rx0, ty, rw, rh, sc(10.0, s) as f32, s, false);
+                let ih = sc(18.0, s);
+                fill_round(&mut cv, rx0 + sc(2.0, s), ty + (rh - ih) / 2, sc(3.0, s).max(2), ih, 1.5, RED_BRIGHT);
             } else if hov {
-                fill_round(&mut cv, rx0, ty, rw, rh, sc(10.0, s) as f32, [255, 255, 255, 10]);
-            }
-            if active {
-                let ih = sc(16.0, s);
-                fill_round(&mut cv, rx0, ty + (rh - ih) / 2, sc(3.0, s).max(2), ih, 1.5, RED);
+                fill_round(&mut cv, rx0, ty, rw, rh, sc(10.0, s) as f32, [255, 255, 255, 12]);
             }
             let ico_sz = sc(17.0, s).max(12);
             let ico_col = if active { TEXT_PRI } else if hov { TEXT_PRI } else { TEXT_MUTED };
@@ -1276,11 +1319,23 @@ impl BodySorStudio {
             });
         }
 
+        // Small subtle bodySOR wordmark at the bottom of the sidebar (above controller hint bar)
+        {
+            let wm_y = py + panel_h - sc(if self.controller_mode { 56.0 } else { 24.0 }, s);
+            let b_txt = "body";
+            let s_txt = "SOR";
+            let bw_m = fonts.heading.measure(b_txt) as i32;
+            let sw_m = fonts.heading.measure(s_txt) as i32;
+            let wm_x = px + (rail_w - (bw_m + sw_m)) / 2;
+            cv.text(&fonts.heading, wm_x, wm_y, b_txt, [215, 213, 210, 210]);
+            cv.text(&fonts.heading, wm_x + bw_m, wm_y, s_txt, [214, 34, 54, 225]);
+        }
+
         // Main page content area
         let cx = px + rail_w + sc(12.0, s);
         let cy = body_y + sc(20.0, s);
         let cw = (px + panel_w - cx - sc(24.0, s)).max(sc(200.0, s));
-        let ch = (body_h - sc(32.0, s)).max(sc(160.0, s));
+        let ch = (body_h - sc(if self.controller_mode { 68.0 } else { 28.0 }, s)).max(sc(160.0, s));
 
         self.focus_state.content_start = self.hits.len();
         match self.tab {
@@ -1354,15 +1409,12 @@ impl BodySorStudio {
                 let active = self.cam_preset == *preset;
                 let hov = mx >= ix && mx < ix + w_p && my >= iy && my < iy + ib;
                 if active {
-                    fill_round(&mut cv, ix, iy, w_p, ib, ib as f32 / 2.0, [255, 255, 255, 26]);
+                    fill_round(&mut cv, ix, iy, w_p, ib, ib as f32 / 2.0, RED);
                 } else if hov {
-                    fill_round(&mut cv, ix, iy, w_p, ib, ib as f32 / 2.0, [255, 255, 255, 12]);
+                    fill_round(&mut cv, ix, iy, w_p, ib, ib as f32 / 2.0, [255, 255, 255, 14]);
                 }
                 let tw = fonts.small.measure(lbl) as i32;
                 cv.text(&fonts.small, ix + (w_p - tw) / 2, baseline_center(iy, ib, &fonts.small), lbl, if active { TEXT_PRI } else { TEXT_SEC });
-                if active {
-                    fill_round(&mut cv, ix + w_p / 2 - sc(6.0, s), iy + ib - sc(5.0, s), sc(12.0, s), sc(2.0, s).max(2), 1.0, RED);
-                }
                 self.hits.push(HitBox { x0: ix, y0: iy, x1: ix + w_p, y1: iy + ib, action: HitAction::SelectCameraPreset(*preset) });
                 ix += w_p;
             }
@@ -1508,7 +1560,7 @@ impl BodySorStudio {
         let x = px + (pw - mw) / 2;
         let y = py + (ph - mh) / 2;
         fill_round(cv, x, y, mw, mh, sc(16.0, s) as f32, BG_PANEL);
-        stroke_round(cv, x, y, mw, mh, sc(16.0, s) as f32, 1.0, [255, 255, 255, 22]);
+        draw_neon_border(cv, x, y, mw, mh, sc(16.0, s) as f32, s, false);
 
         let (title, desc, has_input, confirm_lbl) = match &self.modal {
             ModalKind::ConfirmPurchaseItem(id) => {
@@ -1715,7 +1767,20 @@ impl BodySorStudio {
                         };
                         let col = if missing_n == 0 { GREEN } else { AMBER };
                         draw_text_clipped(cv, &fonts.small, x + pad + sc(12.0, s), box_y + sc(38.0, s), mw - pad * 2 - sc(24.0, s), &status, col);
-                        draw_text_clipped(cv, &fonts.small, x + pad + sc(12.0, s), box_y + sc(58.0, s), mw - pad * 2 - sc(24.0, s), "Preview tries the outfit live on your character before saving.", TEXT_MUTED);
+                        // mini_thumb_strip: show up to 6 piece thumbnails inside the import preview box
+                        let mut mtx = x + pad + sc(12.0, s);
+                        let mty = box_y + sc(56.0, s);
+                        let msz = sc(24.0, s);
+                        for &pid in payload.items.iter().take(6) {
+                            if let Some(pitem) = self.catalog.get(pid).cloned() {
+                                let pcat = self.catalog.categories.iter().find(|c| c.index == pitem.cat);
+                                let plbl = pcat.map_or("", |c| c.label_for(payload.character.gender()));
+                                let psec = pcat.map_or(bodysor_core::catalog::SectionKind::Clothing, |c| c.section);
+                                item_thumbs::draw_item_thumb(cv, &mut self.item_thumbs, &pitem, plbl, psec, mtx, mty, msz, sc(5.0, s) as f32);
+                                stroke_round(cv, mtx, mty, msz, msz, sc(5.0, s) as f32, 1.0, [255, 255, 255, 22]);
+                                mtx += msz + sc(6.0, s);
+                            }
+                        }
                     }
                     Ok(None) => {
                         let msg = if self.share_lookup_pending {

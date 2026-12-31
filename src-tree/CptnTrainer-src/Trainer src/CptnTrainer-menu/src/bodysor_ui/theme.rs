@@ -7,18 +7,20 @@ use crate::font::{Atlas, Face, FontSource};
 use crate::paint::{Canvas, Colour};
 
 // Near-black studio palette: soft charcoal surfaces, off-white type, red only as an accent.
-pub const BG_PANEL: Colour = [14, 14, 16, 246];
+pub const BG_PANEL: Colour = [10, 10, 13, 248];
 pub const BG_RAIL: Colour = [14, 14, 16, 246];
-pub const BG_SURFACE: Colour = [22, 22, 25, 255];
+pub const BG_SURFACE: Colour = [18, 18, 22, 255];
+pub const BG_CARD: Colour = [13, 13, 16, 255];
 pub const BG_ELEVATED: Colour = [30, 30, 34, 255];
 pub const BG_HOVER: Colour = [38, 38, 43, 255];
-pub const BG_SELECTED: Colour = [34, 34, 39, 255];
-pub const BORDER: Colour = [255, 255, 255, 16];
+pub const BG_SELECTED: Colour = [28, 15, 19, 255];
+pub const BORDER: Colour = [255, 255, 255, 24];
 pub const BORDER_RED: Colour = [214, 58, 74, 255];
 pub const HAIRLINE: Colour = [255, 255, 255, 14];
 
-pub const RED: Colour = [206, 48, 64, 255];
-pub const RED_BRIGHT: Colour = [226, 70, 86, 255];
+pub const RED: Colour = [214, 34, 54, 255];
+pub const RED_BRIGHT: Colour = [238, 54, 74, 255];
+pub const RED_PRESSED: Colour = [172, 22, 38, 255];
 pub const RED_DIM: Colour = [120, 40, 50, 220];
 pub const RED_SOFT: Colour = [206, 48, 64, 46];
 
@@ -691,4 +693,35 @@ pub fn tab_display_label(tab: MainTab) -> &'static str {
         MainTab::Admin => "Management",
         other => other.label(),
     }
+}
+
+/// Lightweight red neon glow border using 4 concentric alpha-stepped rounded strokes (no blur cost).
+pub fn draw_neon_border(cv: &mut Canvas, x: i32, y: i32, w: i32, h: i32, radius: f32, s: f32, strong: bool) {
+    let rings: &[(f32, u8)] = if strong {
+        &[(4.0, 22), (2.5, 48), (1.2, 105)]
+    } else {
+        &[(3.0, 18), (1.5, 44)]
+    };
+    for &(off, alpha) in rings {
+        let e = sc(off, s).max(1);
+        stroke_round(cv, x - e, y - e, w + e * 2, h + e * 2, radius + e as f32, (1.4 * s).max(1.0), [214, 34, 54, alpha]);
+    }
+    stroke_round(cv, x, y, w, h, radius, (1.35 * s).max(1.1), [228, 46, 66, if strong { 225 } else { 195 }]);
+}
+
+/// Crisp 1.4px vector shopping cart icon for Buy buttons.
+pub fn draw_cart_icon(cv: &mut Canvas, x: i32, y: i32, sz: i32, col: Colour) {
+    let s = sz as f32;
+    let (x, y) = (x as f32, y as f32);
+    let w = (s / 11.0).max(1.2);
+    let l = |cv: &mut Canvas, a: f32, b: f32, c: f32, d: f32| {
+        cv.stroke_line((x + a * s).round() as i32, (y + b * s).round() as i32, (x + c * s).round() as i32, (y + d * s).round() as i32, w, col);
+    };
+    l(cv, 0.08, 0.18, 0.24, 0.18);
+    l(cv, 0.24, 0.18, 0.34, 0.66);
+    l(cv, 0.34, 0.66, 0.84, 0.66);
+    l(cv, 0.27, 0.32, 0.90, 0.32);
+    l(cv, 0.90, 0.32, 0.82, 0.66);
+    cv.stroke_circle((x + 0.42 * s).round() as i32, (y + 0.84 * s).round() as i32, ((0.08 * s).round().max(1.0) as i32), w, col);
+    cv.stroke_circle((x + 0.76 * s).round() as i32, (y + 0.84 * s).round() as i32, ((0.08 * s).round().max(1.0) as i32), w, col);
 }

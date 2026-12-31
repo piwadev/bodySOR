@@ -14,7 +14,7 @@ fn save_shot(studio: &mut BodySorStudio, w: u32, h: u32, fonts: &StudioFonts, pa
 }
 
 fn main() {
-    let out_dir = PathBuf::from(r"Z:\workspace\bodysor\preview\v0.05");
+    let out_dir = PathBuf::from(r"Z:\workspace\bodysor\preview\v0.06");
     let _ = std::fs::create_dir_all(&out_dir);
 
     let (w, h) = (1920u32, 1080u32);
@@ -238,5 +238,14 @@ fn main() {
     save_shot(&mut studio, w, h, &fonts, &out_dir.join("19_controller_mode.png"));
     studio.controller_mode = false;
     studio.keyboard_focus_visible = false;
+
+    // 20. 4K (3840x2160, 2.0x scale) responsive layout check
+    let fonts_4k = StudioFonts::new(src.as_ref(), 2.0);
+    studio.tab = MainTab::Store;
+    studio.category_idx = 1;
+    studio.item_cursor = 1;
+    studio.controller_mode = true;
+    save_shot(&mut studio, 3840, 2160, &fonts_4k, &out_dir.join("20_scaling_4k.png"));
+    studio.controller_mode = false;
     println!("Rendered previews!");
 }

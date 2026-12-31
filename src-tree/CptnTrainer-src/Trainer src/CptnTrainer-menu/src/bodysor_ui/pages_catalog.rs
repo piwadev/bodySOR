@@ -355,7 +355,7 @@ impl BodySorStudio {
         let sort_txt = format!("Sort  ·  {sort_lbl}");
         let filt_txt = format!("Show  ·  {}", self.filter.label());
         let filt_w = if self.tab == MainTab::Store {
-            fonts.small.measure(&filt_txt) as i32 + sc(28.0, s)
+            fonts.small.measure(&filt_txt) as i32 + sc(40.0, s)
         } else {
             0
         };
@@ -364,18 +364,17 @@ impl BodySorStudio {
 
         let search_active = self.modal == ModalKind::None && self.search_focused;
         fill_round(cv, x, y, search_w, bar_h, sc(10.0, s) as f32, BG_SURFACE);
-        if search_active {
-            stroke_round(cv, x, y, search_w, bar_h, sc(10.0, s) as f32, 1.2, RED);
-        }
+        stroke_round(cv, x, y, search_w, bar_h, sc(10.0, s) as f32, if search_active { 1.3 } else { 1.0 }, if search_active { RED } else { BORDER });
         draw_glyph(cv, Glyph::Search, (x + sc(20.0, s)) as f32, (y + bar_h / 2) as f32, sc(15.0, s) as f32, TEXT_MUTED);
         let search_disp = if self.search_query.is_empty() {
-            if search_active { "Type to search" } else { "Search" }
+            if search_active { "Type to search..." } else { "Search..." }
         } else {
             &self.search_query
         };
         let search_col = if self.search_query.is_empty() { TEXT_MUTED } else { TEXT_PRI };
         draw_text_clipped(cv, &fonts.body, x + sc(36.0, s), baseline_center(y, bar_h, &fonts.body), search_w - sc(70.0, s), search_disp, search_col);
-        self.hits.push(HitBox { x0: x, y0: y, x1: x + search_w - sc(32.0, s), y1: y + bar_h, action: HitAction::FocusSearch });
+        let search_hit_x1 = if self.search_query.is_empty() { x + search_w } else { x + search_w - sc(34.0, s) };
+        self.hits.push(HitBox { x0: x, y0: y, x1: search_hit_x1, y1: y + bar_h, action: HitAction::FocusSearch });
         if !self.search_query.is_empty() {
             let cb = sc(28.0, s);
             let cx0 = x + search_w - cb - sc(6.0, s);
@@ -392,14 +391,17 @@ impl BodySorStudio {
         if filt_w > 0 {
             let hov = mx >= rx && mx < rx + filt_w && my >= y && my < y + bar_h;
             fill_round(cv, rx, y, filt_w, bar_h, sc(10.0, s) as f32, if hov { BG_HOVER } else { BG_SURFACE });
+            stroke_round(cv, rx, y, filt_w, bar_h, sc(10.0, s) as f32, 1.0, BORDER);
             let tw = fonts.small.measure(&filt_txt) as i32;
-            cv.text(&fonts.small, rx + (filt_w - tw) / 2, baseline_center(y, bar_h, &fonts.small), &filt_txt, TEXT_PRI);
+            cv.text(&fonts.small, rx + (filt_w - tw - sc(12.0, s)) / 2, baseline_center(y, bar_h, &fonts.small), &filt_txt, TEXT_PRI);
+            draw_glyph(cv, Glyph::ChevronDown, (rx + filt_w - sc(14.0, s)) as f32, (y + bar_h / 2) as f32, sc(10.0, s) as f32, TEXT_SEC);
             self.hits.push(HitBox { x0: rx, y0: y, x1: rx + filt_w, y1: y + bar_h, action: HitAction::CycleFilter });
             rx += filt_w + ctl_gap;
         }
         {
             let hov = mx >= rx && mx < rx + sort_w && my >= y && my < y + bar_h;
             fill_round(cv, rx, y, sort_w, bar_h, sc(10.0, s) as f32, if hov { BG_HOVER } else { BG_SURFACE });
+            stroke_round(cv, rx, y, sort_w, bar_h, sc(10.0, s) as f32, 1.0, BORDER);
             let tw = fonts.small.measure(&sort_txt) as i32;
             cv.text(&fonts.small, rx + (sort_w - tw) / 2, baseline_center(y, bar_h, &fonts.small), &sort_txt, TEXT_PRI);
             self.hits.push(HitBox { x0: rx, y0: y, x1: rx + sort_w, y1: y + bar_h, action: HitAction::CycleSort });
@@ -427,15 +429,19 @@ impl BodySorStudio {
         }
         let field_hov = mx >= field_x && mx < field_x + field_w && my >= sel_y && my < sel_y + sel_h;
         fill_round(cv, field_x, sel_y, field_w, sel_h, sc(10.0, s) as f32, if field_hov || self.category_menu_open { BG_HOVER } else { BG_SURFACE });
+        stroke_round(cv, field_x, sel_y, field_w, sel_h, sc(10.0, s) as f32, 1.0, BORDER);
+        let cico = sc(16.0, s);
+        draw_tab_icon(cv, self.tab, field_x + sc(12.0, s), sel_y + (sel_h - cico) / 2, cico, TEXT_SEC);
         let cap = "Category";
-        cv.text(&fonts.small, field_x + sc(16.0, s), baseline_center(sel_y, sel_h, &fonts.small), cap, TEXT_MUTED);
+        let cap_x = field_x + sc(34.0, s);
+        cv.text(&fonts.small, cap_x, baseline_center(sel_y, sel_h, &fonts.small), cap, TEXT_MUTED);
         let cap_w = fonts.small.measure(cap) as i32;
         let name = if cur == 0 {
             "All categories".to_string()
         } else {
             cats.get(cur - 1).and_then(|&c| self.catalog.categories.get(c)).map(|c| c.label_for(gender).to_string()).unwrap_or_else(|| "All categories".to_string())
         };
-        draw_text_clipped(cv, &fonts.heading, field_x + sc(16.0, s) + cap_w + sc(14.0, s), baseline_center(sel_y, sel_h, &fonts.heading), field_w - cap_w - sc(90.0, s), &name, TEXT_PRI);
+        draw_text_clipped(cv, &fonts.heading, cap_x + cap_w + sc(10.0, s), baseline_center(sel_y, sel_h, &fonts.heading), field_w - cap_w - sc(114.0, s), &name, TEXT_PRI);
         let count_txt = format!("{} of {}", cur + 1, total_cats);
         draw_text_right(cv, &fonts.small, field_x + field_w - sc(36.0, s), baseline_center(sel_y, sel_h, &fonts.small), &count_txt, TEXT_MUTED);
         draw_glyph(cv, Glyph::ChevronDown, (field_x + field_w - sc(18.0, s)) as f32, (sel_y + sel_h / 2) as f32, sc(12.0, s) as f32, TEXT_SEC);
@@ -452,11 +458,19 @@ impl BodySorStudio {
             } else {
                 &[(0, "Buy this category"), (1, "Buy this section"), (2, "Buy everything")]
             };
-            for &(scope, lbl) in scopes {
-                let bw = fonts.small.measure(lbl) as i32 + sc(20.0, s);
+            for (idx_s, &(scope, lbl)) in scopes.iter().enumerate() {
+                let bw = fonts.small.measure(lbl) as i32 + sc(22.0, s);
                 let hov = mx >= bx && mx < bx + bw && my >= by && my < by + bh;
-                draw_quiet_button(cv, &mut self.hits, &fonts.small, bx, by, bw, bh, lbl, hov, TEXT_SEC, HitAction::BuyAllPrompt(scope));
-                bx += bw + sc(4.0, s);
+                if idx_s == 0 {
+                    fill_round(cv, bx, by, bw, bh, bh as f32 / 2.0, if hov { RED_BRIGHT } else { [154, 24, 38, 235] });
+                    stroke_round(cv, bx, by, bw, bh, bh as f32 / 2.0, 1.0, [224, 46, 66, 170]);
+                    let tw = fonts.small.measure(lbl) as i32;
+                    cv.text(&fonts.small, bx + (bw - tw) / 2, baseline_center(by, bh, &fonts.small), lbl, TEXT_PRI);
+                    self.hits.push(HitBox { x0: bx, y0: by, x1: bx + bw, y1: by + bh, action: HitAction::BuyAllPrompt(scope) });
+                } else {
+                    draw_quiet_button(cv, &mut self.hits, &fonts.small, bx, by, bw, bh, lbl, hov, TEXT_SEC, HitAction::BuyAllPrompt(scope));
+                }
+                bx += bw + sc(6.0, s);
             }
             list_y += bh + sc(6.0, s);
         }
@@ -473,8 +487,14 @@ impl BodySorStudio {
             return;
         }
 
-        let row_h = sc(60.0, s);
-        let visible = (list_h / row_h).max(1) as usize;
+        // Framed dark list card with crisp rounded border
+        let card_pad = sc(4.0, s);
+        fill_round(cv, x, list_y, w, list_h, sc(12.0, s) as f32, BG_CARD);
+        stroke_round(cv, x, list_y, w, list_h, sc(12.0, s) as f32, 1.0, [255, 255, 255, 20]);
+        let inner_y = list_y + card_pad;
+        let inner_h = (list_h - card_pad * 2).max(sc(56.0, s));
+        let row_h = sc(58.0, s);
+        let visible = (inner_h / row_h).max(1) as usize;
         self.last_list_total = items.len();
         self.last_list_visible = visible;
         if self.item_cursor >= items.len() {
@@ -489,35 +509,50 @@ impl BodySorStudio {
                 break;
             }
             let id = items[idx];
-            if self.catalog.get(id).is_none() {
+            let Some(item_cloned) = self.catalog.get(id).cloned() else {
                 continue;
-            }
+            };
+            let item = &item_cloned;
             self.begin_list_row(idx);
-            let Some(item) = self.catalog.get(id) else { continue; };
-            let ry = list_y + (slot as i32) * row_h;
+            let ry = inner_y + (slot as i32) * row_h;
             let selected = idx == self.item_cursor;
             let hov = mx >= x && mx < x + w && my >= ry && my < ry + row_h;
+            if slot > 0 && !selected {
+                fill_rect(cv, x + sc(12.0, s), ry, w - sc(24.0, s), 1, HAIRLINE);
+            }
 
             if selected {
-                fill_round(cv, x, ry + sc(2.0, s), w, row_h - sc(4.0, s), sc(10.0, s) as f32, BG_SELECTED);
-                fill_round(cv, x + sc(6.0, s), ry + row_h / 2 - sc(10.0, s), sc(3.0, s).max(2), sc(20.0, s), 1.5, RED);
+                fill_round(cv, x + sc(4.0, s), ry + sc(2.0, s), w - sc(8.0, s), row_h - sc(4.0, s), sc(10.0, s) as f32, BG_SELECTED);
+                draw_neon_border(cv, x + sc(4.0, s), ry + sc(2.0, s), w - sc(8.0, s), row_h - sc(4.0, s), sc(10.0, s) as f32, s, false);
+                fill_round(cv, x + sc(7.0, s), ry + row_h / 2 - sc(11.0, s), sc(3.0, s).max(2), sc(22.0, s), 1.5, RED_BRIGHT);
             } else if hov {
-                fill_round(cv, x, ry + sc(2.0, s), w, row_h - sc(4.0, s), sc(10.0, s) as f32, [255, 255, 255, 9]);
+                fill_round(cv, x + sc(4.0, s), ry + sc(2.0, s), w - sc(8.0, s), row_h - sc(4.0, s), sc(10.0, s) as f32, [255, 255, 255, 11]);
             }
 
             let owned = self.state.owned_items.contains(&id);
             let equipped = self.state.active_profile().is_equipped(id);
             let previewing = self.preview.is_previewing_item(id);
+            let is_pending = self.pending_commits.iter().any(|p| matches!(p, super::PendingCommit::Item { item_id, .. } if *item_id == id));
 
             let title = clean_name(&item.name);
-            let cat_name = self.catalog.categories.iter().find(|c| c.index == item.cat).map_or("", |c| c.label_for(gender));
+            let cat_obj = self.catalog.categories.iter().find(|c| c.index == item.cat);
+            let cat_name = cat_obj.map_or("", |c| c.label_for(gender));
+            let cat_section = cat_obj.map_or(bodysor_core::catalog::SectionKind::Clothing, |c| c.section);
             let detail = item_detail(&item.variant, cat_name, self.category_idx == 0);
 
-            let act_w = sc(112.0, s);
+            // Crisp 38x38 dark rounded item thumbnail tile on the left
+            let tsz = sc(38.0, s);
+            let tx = x + sc(16.0, s);
+            let ty = ry + (row_h - tsz) / 2;
+            let trad = sc(8.0, s) as f32;
+            super::item_thumbs::draw_item_thumb(cv, &mut self.item_thumbs, item, cat_name, cat_section, tx, ty, tsz, trad);
+            stroke_round(cv, tx, ty, tsz, tsz, trad, 1.0, [255, 255, 255, 24]);
+
+            let act_w = sc(118.0, s);
             let act_x = x + w - sc(16.0, s) - act_w;
             let price_right = x + w - sc(20.0, s);
-            let text_x = x + sc(20.0, s);
-            let text_max_w = (act_x - text_x - sc(16.0, s)).max(sc(80.0, s));
+            let text_x = tx + tsz + sc(14.0, s);
+            let text_max_w = (act_x - text_x - sc(14.0, s)).max(sc(80.0, s));
 
             draw_text_clipped(cv, &fonts.body, text_x, ry + sc(26.0, s), text_max_w, &title, TEXT_PRI);
             if !detail.is_empty() {
@@ -549,12 +584,17 @@ impl BodySorStudio {
                 let btn_h = sc(34.0, s);
                 let btn_y = ry + (row_h - btn_h) / 2;
                 let btn_hov = mx >= act_x && mx < act_x + act_w && my >= btn_y && my < btn_y + btn_h;
-                if !equipped {
-                    fill_round(cv, act_x, btn_y, act_w, btn_h, sc(9.0, s) as f32, if btn_hov { RED_BRIGHT } else { RED });
+                let btn_col = if is_pending {
+                    BG_ELEVATED
+                } else if !equipped {
+                    if btn_hov { RED_BRIGHT } else { RED }
                 } else {
-                    fill_round(cv, act_x, btn_y, act_w, btn_h, sc(9.0, s) as f32, if btn_hov { BG_HOVER } else { BG_ELEVATED });
-                }
-                let label = if equipped {
+                    if btn_hov { BG_HOVER } else { BG_ELEVATED }
+                };
+                fill_round(cv, act_x, btn_y, act_w, btn_h, sc(9.0, s) as f32, btn_col);
+                let label = if is_pending {
+                    "Applying...".to_string()
+                } else if equipped {
                     "Remove".to_string()
                 } else if buy {
                     format!("Buy  ${}", item.base_price)
@@ -562,7 +602,16 @@ impl BodySorStudio {
                     "Wear".to_string()
                 };
                 let tw = fonts.small.measure(&label) as i32;
-                draw_text_clipped(cv, &fonts.small, act_x + ((act_w - tw) / 2).max(4), baseline_center(btn_y, btn_h, &fonts.small), act_w - 8, &label, TEXT_PRI);
+                if buy && !is_pending {
+                    let csz = sc(14.0, s);
+                    let gap = sc(6.0, s);
+                    let total_w = csz + gap + tw;
+                    let sx = act_x + ((act_w - total_w) / 2).max(4);
+                    draw_cart_icon(cv, sx, btn_y + (btn_h - csz) / 2, csz, TEXT_PRI);
+                    draw_text_clipped(cv, &fonts.small, sx + csz + gap, baseline_center(btn_y, btn_h, &fonts.small), act_w - csz - gap - 8, &label, TEXT_PRI);
+                } else {
+                    draw_text_clipped(cv, &fonts.small, act_x + ((act_w - tw) / 2).max(4), baseline_center(btn_y, btn_h, &fonts.small), act_w - 8, &label, if is_pending { TEXT_MUTED } else { TEXT_PRI });
+                }
                 self.hits.push(HitBox { x0: act_x, y0: btn_y, x1: act_x + act_w, y1: btn_y + btn_h, action });
                 if previewing {
                     draw_text_right(cv, &fonts.small, act_x - sc(14.0, s), baseline_center(ry, row_h, &fonts.small), "Previewing", AMBER);

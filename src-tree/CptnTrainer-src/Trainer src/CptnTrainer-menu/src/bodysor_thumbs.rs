@@ -95,3 +95,17 @@ pub fn copy_thumb(from_id: &str, to_id: &str) {
         let _ = fs::copy(src, thumb_path(to_id));
     }
 }
+
+pub fn item_thumb_dir() -> PathBuf {
+    bodysor_core::storage::default_data_dir().join("item_thumbs")
+}
+
+pub fn item_thumb_path(item_id: u32) -> PathBuf {
+    item_thumb_dir().join(format!("{item_id}.png"))
+}
+
+pub fn load_item_thumb(item_id: u32) -> Option<ThumbImage> {
+    let bytes = fs::read(item_thumb_path(item_id)).ok()?;
+    let (w, h, rgba) = bodysor_core::png_out::decode_rgba_png(&bytes)?;
+    Some(ThumbImage { w, h, rgba })
+}
