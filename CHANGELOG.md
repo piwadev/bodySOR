@@ -15,6 +15,7 @@
 - The loader now shows the bodySOR name and the current version, instead of the old viseSOR name and v0.01.
 - The loader follows the Windows display scaling from 100% to 200%.
 - The loader uses the keyboard (Tab, Enter, arrows) and a controller, and it redraws only when something changes, so it stays quiet while idle.
+- The loader now shows the game folder below the status, with clear space above the main button. The progress bar only appears while an update is downloading.
 
 ## v0.08 - 2026-12-31
 

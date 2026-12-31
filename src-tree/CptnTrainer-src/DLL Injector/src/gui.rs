@@ -48,22 +48,22 @@ const TIMER_PAD: usize = 3;
 
 // Logical layout (96 DPI units).
 const W: i32 = 880;
-const H: i32 = 576;
+const H: i32 = 608;
 const TITLE_H: i32 = 40;
 const LX: i32 = 24;
 const LW: i32 = 392;
 const RX: i32 = 432;
 const RW: i32 = 424;
-const HERO_Y: i32 = 52;
-const HERO_H: i32 = 208;
-const CARDS_Y: i32 = 268;
-const CARD_H: i32 = 54;
-const UPD_Y: i32 = 388;
-const UPD_H: i32 = 78;
-const LINKS_Y: i32 = 474;
+const HERO_Y: i32 = 46;
+const HERO_H: i32 = 240;
+const CARDS_Y: i32 = 296;
+const CARD_H: i32 = 52;
+const UPD_Y: i32 = 418;
+const UPD_H: i32 = 84;
+const LINKS_Y: i32 = 512;
 const LINKS_H: i32 = 78;
-const CL_Y: i32 = 52;
-const CL_H: i32 = 500;
+const CL_Y: i32 = 46;
+const CL_H: i32 = 544;
 const CL_ROW: i32 = 19;
 
 const fn rgb(r: u32, g: u32, b: u32) -> COLORREF {
@@ -454,12 +454,12 @@ const WINBTN_W: i32 = 30;
 const WINBTN_H: i32 = 24;
 
 const PRI_X: i32 = LX + 16;
-const PRI_Y: i32 = HERO_Y + 128;
+const PRI_Y: i32 = HERO_Y + 134;
 const PRI_W: i32 = LW - 32;
 const PRI_H: i32 = 44;
 
-const SEC_Y: i32 = HERO_Y + 176;
-const SEC_H: i32 = 26;
+const SEC_Y: i32 = HERO_Y + 194;
+const SEC_H: i32 = 28;
 const SEC_W: i32 = (LW - 32 - 8) / 2;
 const BROWSE_X: i32 = LX + 16;
 const UNINST_X: i32 = BROWSE_X + SEC_W + 8;
@@ -470,7 +470,7 @@ const CARD_W: i32 = (LW - CARD_GAP) / 2;
 const UPD_BTN_W: i32 = 132;
 const UPD_BTN_H: i32 = 34;
 const UPD_BTN_X: i32 = LX + LW - 16 - UPD_BTN_W;
-const UPD_BTN_Y: i32 = UPD_Y + 36;
+const UPD_BTN_Y: i32 = UPD_Y + (UPD_H - UPD_BTN_H) / 2;
 
 const LINK_H: i32 = 28;
 const LINK_GAP: i32 = 8;
@@ -488,7 +488,7 @@ const DROP_PAD: i32 = 6;
 const DROP_W: i32 = 150;
 
 fn drop_top() -> i32 {
-    LINK_ROW1 - DROP_PAD * 2 - lang::COUNT as i32 * DROP_ROW - 4
+    LINK_ROW1 - DROP_PAD * 2 - lang::COUNT as i32 * DROP_ROW - 8
 }
 
 // ---------------------------------------------------------------------
@@ -1571,7 +1571,7 @@ fn pill_primary(c: &mut Canvas, s: f32, x: i32, y: i32, w: i32, h: i32, hover: f
         [255, 120, 128],
         1.0 * s,
         [235, 36, 56],
-        (10.0 + 8.0 * pulse) * s,
+        (8.0 + 4.0 * pulse) * s,
         0.28 + 0.32 * pulse + 0.12 * hover,
     );
 }
@@ -1711,56 +1711,29 @@ unsafe fn paint_to_dib(
             );
         }
 
-        // progress track
-        let track_x = LX + 16;
-        let track_y = UPD_Y + 58;
-        let track_w = if app.has_update_banner() { UPD_BTN_X - track_x - 12 } else { LW - 32 };
-        c.glow_round_rect(
-            track_x as f32 * s,
-            track_y as f32 * s,
-            track_w as f32 * s,
-            6.0 * s,
-            3.0 * s,
-            [36, 32, 36],
-            [28, 26, 30],
-            1.0,
-            [0, 0, 0],
-            0.0,
-            [0, 0, 0],
-            0.0,
-            0.0,
-        );
-        let (fill, busy) = progress_fill(app);
-        if fill > 0.0 || busy {
-            let t = if app.preview_mode {
-                0.35
-            } else {
-                app.anim_start.elapsed().as_secs_f32()
-            };
-            let (fx, fw) = if busy {
-                let span = 0.34;
-                let pos = (t * 0.55).fract();
-                let start = pos * (1.0 + span) - span;
-                let a = start.clamp(0.0, 1.0);
-                let b = (start + span).clamp(0.0, 1.0);
-                (a, (b - a).max(0.02))
-            } else {
-                (0.0, fill)
-            };
+        // Only an active update download shows a progress bar.
+        if app.update_downloading {
+            let track_x = LX + 16;
+            let track_y = UPD_Y + 60;
+            let track_w = if app.has_update_banner() { UPD_BTN_X - track_x - 16 } else { LW - 32 };
             c.glow_round_rect(
-                (track_x as f32 + fx * track_w as f32) * s,
+                track_x as f32 * s, track_y as f32 * s, track_w as f32 * s, 6.0 * s,
+                3.0 * s, [42, 42, 46], [36, 36, 40], 1.0,
+                [0, 0, 0], 0.0, [0, 0, 0], 0.0, 0.0,
+            );
+            let t = if app.preview_mode { 0.35 } else { app.anim_start.elapsed().as_secs_f32() };
+            let span = 0.34;
+            let pos = (t * 0.55).fract();
+            let start = pos * (1.0 + span) - span;
+            let a = start.clamp(0.0, 1.0);
+            let b = (start + span).clamp(0.0, 1.0);
+            c.glow_round_rect(
+                (track_x as f32 + a * track_w as f32) * s,
                 track_y as f32 * s,
-                (fw * track_w as f32).max(4.0) * s,
-                6.0 * s,
-                3.0 * s,
-                [244, 70, 86],
-                [190, 28, 46],
-                1.0,
-                [0, 0, 0],
-                0.0,
-                [230, 40, 60],
-                5.0 * s,
-                0.45,
+                ((b - a).max(0.02) * track_w as f32).max(4.0) * s,
+                6.0 * s, 3.0 * s,
+                [244, 70, 86], [190, 28, 46], 1.0,
+                [0, 0, 0], 0.0, [230, 40, 60], 3.0 * s, 0.25,
             );
         }
 
@@ -1781,7 +1754,7 @@ unsafe fn paint_to_dib(
 
         // status dot
         let (_, dot) = phase_text(app);
-        c.disc(px(s, LX + 28) as f32, px(s, HERO_Y + 104) as f32, 4.2 * s, dot, 8.0 * s, 0.7);
+        c.disc(px(s, LX + 28) as f32, px(s, HERO_Y + 75) as f32, 4.2 * s, dot, 8.0 * s, 0.7);
 
         if app.lang_open {
             let top = drop_top();
@@ -1827,22 +1800,43 @@ unsafe fn paint_to_dib(
         draw_changelog_bar(&mut c, s, app);
     }
 
+    let changelog_end = changelog_max_scroll(app);
+    // Fade changelog text near the top and bottom of its scrolling area.
+    let fade_x0 = px(s, RX + 8).clamp(0, w);
+    let fade_x1 = px(s, RX + RW - 16).clamp(0, w);
+    let fade_top = px(s, CL_Y + 44).clamp(0, h);
+    let fade_bottom = px(s, CL_Y + CL_H - 12).clamp(0, h);
+    let fade_h = px(s, 16).max(1);
+    let pixels = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
+    let mut saved: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+    for y in fade_top..fade_bottom {
+        let mut edge = fade_h;
+        if app.changelog_scroll > 0.5 {
+            edge = edge.min(y - fade_top);
+        }
+        if app.changelog_scroll < changelog_end {
+            edge = edge.min(fade_bottom - 1 - y);
+        }
+        if edge < fade_h {
+            let start = ((y * w + fade_x0) * 4) as usize;
+            let len = ((fade_x1 - fade_x0).max(0) * 4) as usize;
+            saved.push((start, edge as usize, pixels[start..start + len].to_vec()));
+        }
+    }
     draw_texts(mem, s, app);
+    gdi::GdiFlush();
+    let pixels = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
+    for (start, edge, background) in saved {
+        let alpha = edge as f32 / fade_h as f32;
+        for (i, bg) in background.iter().enumerate() {
+            if i % 4 != 3 {
+                let fg = pixels[start + i] as f32;
+                pixels[start + i] = (*bg as f32 + (fg - *bg as f32) * alpha).round() as u8;
+            }
+        }
+    }
     SelectObject(mem, old_bmp);
     Some((mem, bmp, bits as *mut u8))
-}
-
-fn progress_fill(app: &App) -> (f32, bool) {
-    if app.update_downloading || app.install_busy {
-        return (0.0, true);
-    }
-    if app.has_update_banner() {
-        return (0.0, false);
-    }
-    if app.update_checked_ok {
-        return (1.0, false);
-    }
-    (0.0, false)
 }
 
 fn focus_rect(app: &App, f: Hover) -> Option<(i32, i32, i32, i32, f32)> {
@@ -2061,6 +2055,70 @@ fn fit(dc: HDC, s: f32, text: &str, size: i32, weight: i32, max_w: i32) -> Strin
     }
 }
 
+unsafe fn middle_ellipsis(dc: HDC, s: f32, text: &str, size: i32, weight: i32, max_w: i32) -> String {
+    let max_px = px(s, max_w);
+    let font_px = px(s, size).max(8);
+    if measure(dc, text, font_px, weight) <= max_px {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let candidate = |keep: usize| -> String {
+        let left = keep / 3;
+        let right = keep - left;
+        let mut out: String = chars[..left].iter().collect();
+        out.push('…');
+        out.extend(chars[chars.len() - right..].iter());
+        out
+    };
+    let mut lo = 0;
+    let mut hi = chars.len().saturating_sub(1);
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        if measure(dc, &candidate(mid), font_px, weight) <= max_px {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    candidate(lo)
+}
+
+unsafe fn status_details(dc: HDC, s: f32, app: &App) -> Vec<String> {
+    let width = LW - 40;
+    let warning = app.install_status == lang::tr().installed_warn;
+    if app.install_tone == Tone::Err || warning {
+        let message = app.install_status.replace('\r', " ").replace('\n', " ");
+        if measure(dc, &message, px(s, 12).max(8), REGULAR) <= px(s, width) {
+            return vec![message];
+        }
+        let words: Vec<&str> = message.split_whitespace().collect();
+        let mut first = String::new();
+        let mut i = 0;
+        while i < words.len() {
+            let next = if first.is_empty() { words[i].to_string() } else { format!("{} {}", first, words[i]) };
+            if measure(dc, &next, px(s, 12).max(8), REGULAR) > px(s, width) {
+                break;
+            }
+            first = next;
+            i += 1;
+        }
+        if first.is_empty() {
+            return vec![middle_ellipsis(dc, s, &message, 12, REGULAR, width)];
+        }
+        return vec![first, fit(dc, s, &words[i..].join(" "), 12, REGULAR, width)];
+    }
+    if let Some(dir) = &app.install_dir {
+        return vec![middle_ellipsis(dc, s, &dir.display().to_string(), 12, REGULAR, width)];
+    }
+    let message = app.install_status
+        .replace(" — press F8 (or RB + A) in game.", "")
+        .replace(" — press F8 in game.", "")
+        .replace(" — press F3 in game.", "")
+        .replace("F8 (or RB + A)", "F3")
+        .replace("F8", "F3");
+    vec![fit(dc, s, &message, 12, REGULAR, width)]
+}
+
 unsafe fn draw_texts(dc: HDC, s: f32, app: &App) {
     // Title bar
     put(dc, s, 16, 6, "b", 22, SEMI, Align::Left, RED_BRIGHT);
@@ -2069,20 +2127,34 @@ unsafe fn draw_texts(dc: HDC, s: f32, app: &App) {
     put(dc, s, MIN_X + WINBTN_W / 2, 9, "–", 16, MEDIUM, Align::Center, SOFT);
     put(dc, s, CLOSE_X + WINBTN_W / 2, 9, "×", 16, MEDIUM, Align::Center, SOFT);
 
+    // Keep underlying text from showing through the language menu.
+    if app.lang_open {
+        let top = drop_top();
+        let dh = lang::COUNT as i32 * DROP_ROW + DROP_PAD * 2;
+        gdi::ExcludeClipRect(dc, px(s, link_x(0)), px(s, top), px(s, link_x(0) + DROP_W), px(s, top + dh));
+    }
+
     // Hero logo
-    put(dc, s, LX + 18, HERO_Y + 8, "b", 54, SEMI, Align::Left, RED_BRIGHT);
-    wordmark(dc, s, LX + 62, HERO_Y + 26, 30);
-    put(dc, s, LX + LW - 18, HERO_Y + 34, update::VERSION, 13, MEDIUM, Align::Right, MUTED);
+    put(dc, s, LX + 16, HERO_Y - 2, "b", 50, SEMI, Align::Left, RED_BRIGHT);
+    wordmark(dc, s, LX + 56, HERO_Y + 14, 30);
+    put(dc, s, LX + LW - 18, HERO_Y + 22, update::VERSION, 13, MEDIUM, Align::Right, MUTED);
 
     let (status, _) = phase_text(app);
-    put(dc, s, LX + 40, HERO_Y + 94, &status, 15, SEMI, Align::Left, WHITE);
-    let detail = fit(dc, s, &app.install_status.replace("F8 (or RB + A)", "F3").replace("F8", "F3"), 12, REGULAR, LW - 40);
-    let detail_col = match app.install_tone {
-        Tone::Ok => SOFT,
-        Tone::Err => ERRCOL,
-        Tone::Neutral => MUTED,
+    let status = fit(dc, s, &status, 15, SEMI, LW - 58);
+    put(dc, s, LX + 40, HERO_Y + 66, &status, 15, SEMI, Align::Left, WHITE);
+    let details = status_details(dc, s, app);
+    let detail_col = if app.install_tone == Tone::Err {
+        ERRCOL
+    } else if app.install_status == lang::tr().installed_warn {
+        AMBER
+    } else if app.install_dir.is_some() {
+        SOFT
+    } else {
+        MUTED
     };
-    put(dc, s, LX + 18, HERO_Y + 114, &detail, 12, REGULAR, Align::Left, detail_col);
+    for (i, detail) in details.iter().enumerate() {
+        put(dc, s, LX + 18, HERO_Y + 89 + i as i32 * 16, detail, 12, REGULAR, Align::Left, detail_col);
+    }
 
     put(
         dc,
@@ -2143,11 +2215,12 @@ unsafe fn draw_texts(dc: HDC, s: f32, app: &App) {
         let y = CARDS_Y + row * (CARD_H + CARD_GAP);
         put(dc, s, x + 12, y + 8, label, 10, SEMI, Align::Left, RED_BRIGHT);
         let shown = fit(dc, s, value, 13, MEDIUM, CARD_W - 22);
-        put(dc, s, x + 12, y + 28, &shown, 13, MEDIUM, Align::Left, WHITE);
+        put(dc, s, x + 12, y + 26, &shown, 13, MEDIUM, Align::Left, WHITE);
     }
 
     // Update card
-    put(dc, s, LX + 16, UPD_Y + 10, "UPDATES", 10, SEMI, Align::Left, RED_BRIGHT);
+    let upd_top = if app.update_downloading { UPD_Y + 10 } else { UPD_Y + 21 };
+    put(dc, s, LX + 16, upd_top, "UPDATES", 10, SEMI, Align::Left, RED_BRIGHT);
     let upd_line = if app.update_downloading {
         app.update_status_short.clone()
     } else if let Some(err) = &app.update_error {
@@ -2172,8 +2245,9 @@ unsafe fn draw_texts(dc: HDC, s: f32, app: &App) {
     } else {
         SOFT
     };
-    let upd_shown = fit(dc, s, &upd_line, 13, MEDIUM, LW - 32);
-    put(dc, s, LX + 16, UPD_Y + 28, &upd_shown, 13, MEDIUM, Align::Left, upd_col);
+    let upd_width = if app.has_update_banner() { UPD_BTN_X - (LX + 16) - 16 } else { LW - 32 };
+    let upd_shown = fit(dc, s, &upd_line, 13, MEDIUM, upd_width);
+    put(dc, s, LX + 16, upd_top + 20, &upd_shown, 13, MEDIUM, Align::Left, upd_col);
     if app.has_update_banner() {
         let label = if app.update_manual_tag.is_some() && app.update_ready.is_none() {
             "OPEN PAGE"
@@ -2199,6 +2273,7 @@ unsafe fn draw_texts(dc: HDC, s: f32, app: &App) {
     }
 
     if app.lang_open {
+        gdi::SelectClipRgn(dc, null_mut());
         let top = drop_top();
         for i in 0..lang::COUNT {
             let y = top + DROP_PAD + i as i32 * DROP_ROW;
