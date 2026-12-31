@@ -673,6 +673,13 @@ pub fn run() {
                 if work & knobs::THUMB != 0 {
                     thumbnail(game.hwnd, rect);
                 }
+                if work & knobs::BODYSOR_THUMB != 0 {
+                    // Hide the studio overlay for this capture so the character is photographed cleanly.
+                    overlay.menu.hide();
+                    overlay.mods.hide();
+                    overlay.pointer.hide();
+                    bodysor_thumb(game.hwnd, rect);
+                }
                 // The menu: shown while open, repainted when its picture, its
                 // place or the sliding band changed.
                 let mut shown_now = false;
@@ -1446,6 +1453,22 @@ fn capture(
 
 /// The picture of an object or a menu entry the trainer asked for
 /// ([`knobs::ask_thumbnail`]): a square of the game's frame.
+
+/// Captures a cropped character thumbnail for a bodySOR clothing bag outfit.
+fn bodysor_thumb(hwnd: Option<HWND>, rect: (i32, i32, u32, u32)) {
+    let Some((outfit_id, path)) = knobs::take_bodysor_thumb() else {
+        return;
+    };
+    match grab(hwnd, rect, true)
+        .and_then(|(w, h, rgba)| cptn_trainer_menu::bodysor_thumbs::save_cropped_thumb(&path, w, h, &rgba))
+    {
+        Ok(()) => {
+            knobs::notify_bodysor_thumb_done(outfit_id);
+            log(&format!("bodySOR outfit thumbnail saved to {}", path.display()));
+        }
+        Err(why) => log(&format!("bodySOR outfit thumbnail failed: {why}")),
+    }
+}
 fn thumbnail(hwnd: Option<HWND>, rect: (i32, i32, u32, u32)) {
     let Some((name, at, shot)) = knobs::take_thumbnail() else {
         return;

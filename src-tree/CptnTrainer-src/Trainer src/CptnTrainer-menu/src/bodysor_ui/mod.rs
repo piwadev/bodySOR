@@ -16,7 +16,7 @@ use bodysor_core::nav::{ListScroll, NavDir};
 use bodysor_core::preview::PreviewController;
 use bodysor_core::state::{BodySorState, CharacterId};
 use bodysor_core::storage::{load_state, try_auto_migrate_visesor};
-use bodysor_core::ui::{CameraPreset, MainTab, SortMode, StoreFilter};
+use bodysor_core::ui::{CameraFocus, CameraPreset, MainTab, SortMode, StoreFilter};
 
 use crate::paint::{Canvas, Layers};
 
@@ -123,8 +123,14 @@ pub struct BodySorStudio {
     pub admin_subtab: AdminSubTab,
     // Camera
     pub cam_preset: CameraPreset,
+    pub cam_focus: CameraFocus,
     pub cam_yaw: f32,
+    pub cam_pitch: f32,
     pub cam_zoom: f32,
+    // Outfit thumbnails (cached in memory)
+    pub thumb_cache: std::collections::HashMap<String, Option<crate::bodysor_thumbs::ThumbImage>>,
+    pub pending_thumb_capture: Option<(String, Instant, bool)>,
+    pub restore_preview_on_thumb: Option<String>,
     // Preview, Focus & Modals
     pub preview: PreviewController,
     pub modal: ModalKind,
@@ -152,6 +158,10 @@ pub struct BodySorStudio {
     // Input tracking
     pub last_mouse: (i32, i32),
     pub mouse_was_down: bool,
+    pub rmb_was_down: bool,
+    pub rmb_last_pos: (i32, i32),
+    pub keyboard_focus_visible: bool,
+    pub last_panel_x1: i32,
     pub open_key_was_down: bool,
     pub report_key_was_down: bool,
     pub repeat_vk: Option<u8>,
@@ -227,8 +237,13 @@ impl BodySorStudio {
             outfit_stripped: false,
             admin_subtab: AdminSubTab::Items,
             cam_preset: CameraPreset::FullBody,
+            cam_focus: CameraFocus::Auto,
             cam_yaw: 0.0,
+            cam_pitch: 0.0,
             cam_zoom: 1.0,
+            thumb_cache: std::collections::HashMap::new(),
+            pending_thumb_capture: None,
+            restore_preview_on_thumb: None,
             preview: PreviewController::default(),
             modal: ModalKind::None,
             text_buf: String::new(),
@@ -253,6 +268,10 @@ impl BodySorStudio {
             auto_loaded_once: false,
             last_mouse: (0, 0),
             mouse_was_down: false,
+            rmb_was_down: false,
+            rmb_last_pos: (0, 0),
+            keyboard_focus_visible: false,
+            last_panel_x1: 860,
             open_key_was_down: false,
             report_key_was_down: false,
             repeat_vk: None,
@@ -270,6 +289,30 @@ impl BodySorStudio {
         s
     }
 
+    /// Returns the cached thumbnail image for a clothing bag outfit, loading from disk once.
+    pub fn get_thumb(&mut self, outfit_id: &str) -> Option<crate::bodysor_thumbs::ThumbImage> {
+        if !self.thumb_cache.contains_key(outfit_id) {
+            let loaded = crate::bodysor_thumbs::load_thumb(outfit_id);
+            self.thumb_cache.insert(outfit_id.to_string(), loaded);
+        }
+        self.thumb_cache.get(outfit_id).and_then(|o| o.clone())
+    }
+
+    /// Updates the camera focus point to match the currently selected catalog category.
+    pub fn update_camera_focus_for_category(&mut self) {
+        let cats = self.categories_for_tab();
+        let focus = if self.category_idx == 0 {
+            CameraFocus::Auto
+        } else {
+            cats.get(self.category_idx - 1)
+                .and_then(|&ci| self.catalog.categories.get(ci))
+                .map(|c| CameraFocus::for_category_key(&c.key))
+                .unwrap_or(CameraFocus::Auto)
+        };
+        self.cam_focus = focus;
+        self.cam_pitch = 0.0;
+        self.push_camera();
+    }
     pub fn tick_runtime(&mut self) {
         if let Some(note) = self.startup_note.take() {
             self.toast(note, true);
@@ -284,6 +327,28 @@ impl BodySorStudio {
             .tick(self.state.settings.preview_while_browsing, self.elapsed_ms);
         self.apply_preview_action(act);
 
+        // Handle pending and completed outfit thumbnail captures.
+        if let Some((ref tid, fire_at, restore_after)) = self.pending_thumb_capture
+            && now >= fire_at
+        {
+            let tid = tid.clone();
+            self.pending_thumb_capture = None;
+            if restore_after {
+                self.restore_preview_on_thumb = Some(tid.clone());
+            }
+            crate::knobs::ask_bodysor_thumb(tid.clone(), crate::bodysor_thumbs::thumb_path(&tid));
+        }
+        let done_thumbs = crate::knobs::take_bodysor_thumb_done();
+        if !done_thumbs.is_empty() {
+            for tid in done_thumbs {
+                self.thumb_cache.remove(&tid);
+                if self.restore_preview_on_thumb.as_deref() == Some(tid.as_str()) {
+                    self.restore_preview_on_thumb = None;
+                    self.cancel_active_preview();
+                }
+            }
+            self.version = self.version.wrapping_add(1);
+        }
         if let Some((_, _, at)) = self.toast {
             if now.duration_since(at) > Duration::from_secs(4) {
                 self.toast = None;
@@ -561,6 +626,10 @@ impl BodySorStudio {
             };
             if (mx, my) != self.last_mouse {
                 self.last_mouse = (mx, my);
+                if self.keyboard_focus_visible {
+                    self.keyboard_focus_visible = false;
+                    self.version = self.version.wrapping_add(1);
+                }
                 if self.dragging_slider.is_some() {
                     self.update_slider_drag(mx);
                 } else {
@@ -599,12 +668,35 @@ impl BodySorStudio {
         }
         self.mouse_was_down = lmb;
 
+        // Camera look via Right Mouse Button drag (never conflicts with left-click menu UI).
+        let rmb = knobs::ll_button(1).unwrap_or_else(|| crate::poll::down(0x02));
+        if on_title && rmb {
+            let (mx, my) = self.last_mouse;
+            if self.rmb_was_down {
+                let dx = mx - self.rmb_last_pos.0;
+                let dy = my - self.rmb_last_pos.1;
+                if dx != 0 || dy != 0 {
+                    self.cam_yaw = (self.cam_yaw - dx as f32 * 0.35) % 360.0;
+                    self.cam_pitch = (self.cam_pitch + dy as f32 * 0.22).clamp(-35.0, 35.0);
+                    self.push_camera();
+                }
+            }
+            self.rmb_last_pos = (mx, my);
+        }
+        self.rmb_was_down = on_title && rmb;
+
         // Point #3: Wheel scrolling routed to active list, decoupled from cursor.
         let wheel = knobs::take_wheel();
         if wheel != 0 {
-            let delta = if wheel > 0 { 2 } else { -2 };
-            if self.apply_wheel_to_active_list(delta) {
-                self.version = self.version.wrapping_add(1);
+            if self.last_mouse.0 > self.last_panel_x1 || self.rmb_was_down {
+                let step = if wheel > 0 { 0.14 } else { -0.14 };
+                self.cam_zoom = (self.cam_zoom + step).clamp(0.45, 2.6);
+                self.push_camera();
+            } else {
+                let delta = if wheel > 0 { 2 } else { -2 };
+                if self.apply_wheel_to_active_list(delta) {
+                    self.version = self.version.wrapping_add(1);
+                }
             }
         }
 
@@ -759,6 +851,23 @@ impl BodySorStudio {
 
         let key_edge = |vk: u8, prev: &[bool; 256]| crate::poll::down(vk) && !prev[vk as usize];
 
+        // Right-stick camera look on controller (free while D-pad / buttons drive the menu).
+        if let Some((_lx, _ly, rx, ry, _lt, _rt)) = pads.sticks_fast()
+            && (rx.abs() > 0.01 || ry.abs() > 0.01)
+        {
+            self.cam_yaw = (self.cam_yaw + rx * 2.8) % 360.0;
+            self.cam_pitch = (self.cam_pitch + ry * 1.6).clamp(-35.0, 35.0);
+            self.push_camera();
+        }
+        if pad_edge != 0
+            || key_edge(0x25, &self.keys_prev)
+            || key_edge(0x26, &self.keys_prev)
+            || key_edge(0x27, &self.keys_prev)
+            || key_edge(0x28, &self.keys_prev)
+            || key_edge(0x09, &self.keys_prev)
+        {
+            self.keyboard_focus_visible = true;
+        }
         // Esc / Backspace / Pad B: close modal or close menu
         if key_edge(0x1B, &self.keys_prev)
             || key_edge(0x08, &self.keys_prev)

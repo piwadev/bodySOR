@@ -258,7 +258,9 @@ impl BodySorStudio {
             bodysor_bridge::enqueue(BridgeCmd::SetCamera {
                 active,
                 preset: self.cam_preset,
+                focus: self.cam_focus,
                 yaw_deg: self.cam_yaw,
+                pitch_deg: self.cam_pitch,
                 zoom: self.cam_zoom,
             });
         }
@@ -511,6 +513,8 @@ impl BodySorStudio {
                     self.saved_scroll.offset = 0;
                     self.admin_scroll.offset = 0;
                     self.focused_hit = None;
+                    self.cam_focus = bodysor_core::ui::CameraFocus::Auto;
+                    self.cam_pitch = 0.0;
                     if t == MainTab::FaceDetails || t == MainTab::Makeup || t == MainTab::Hairstyles
                     {
                         self.cam_preset = bodysor_core::ui::CameraPreset::FaceCloseUp;
@@ -519,6 +523,7 @@ impl BodySorStudio {
                         || t == MainTab::Outfits
                         || t == MainTab::Wardrobe
                         || t == MainTab::Store
+                        || t == MainTab::Accessories
                     {
                         self.cam_preset = bodysor_core::ui::CameraPreset::FullBody;
                         self.push_camera();
@@ -571,12 +576,14 @@ impl BodySorStudio {
                     self.item_scroll.offset = 0;
                 }
                 self.category_menu_open = false;
+                self.update_camera_focus_for_category();
             }
             HitAction::SelectCategory(ci) => {
                 self.category_menu_open = false;
                 self.category_idx = ci;
                 self.item_cursor = 0;
                 self.item_scroll.offset = 0;
+                self.update_camera_focus_for_category();
             }
             HitAction::SelectItemRow(idx) => {
                 let items = self.filtered_items_cached();
@@ -807,20 +814,85 @@ impl BodySorStudio {
                     self.toast("Equipped custom outfit", false);
                 }
             }
+            HitAction::PreviewCustomOutfit(cid) => {
+                let outfit = self
+                    .state
+                    .active_profile()
+                    .custom_outfits
+                    .iter()
+                    .find(|o| o.id == cid)
+                    .cloned();
+                if let Some(o) = outfit {
+                    let same = self
+                        .preview
+                        .active_target()
+                        .is_some_and(|t| t.label == o.name && t.items == o.items);
+                    if same {
+                        self.cancel_active_preview();
+                        self.toast("Preview ended", false);
+                    } else {
+                        let act = self.preview.apply_manual(PreviewTarget {
+                            items: o.items,
+                            label: o.name.clone(),
+                        });
+                        self.apply_preview_action(act);
+                        self.toast(format!("Previewing {}", o.name), false);
+                    }
+                }
+            }
+            HitAction::RefreshCustomOutfitThumb(cid) => {
+                let outfit = self
+                    .state
+                    .active_profile()
+                    .custom_outfits
+                    .iter()
+                    .find(|o| o.id == cid)
+                    .cloned();
+                if let Some(o) = outfit {
+                    self.cam_focus = bodysor_core::ui::CameraFocus::FullBody;
+                    self.cam_preset = bodysor_core::ui::CameraPreset::FullBody;
+                    self.cam_yaw = 0.0;
+                    self.cam_pitch = 0.0;
+                    self.push_camera();
+                    let already_worn = self.state.active_profile().all_worn_items() == o.items;
+                    let restore_after = if !already_worn && !o.items.is_empty() {
+                        let act = self.preview.apply_manual(PreviewTarget {
+                            items: o.items,
+                            label: o.name,
+                        });
+                        self.apply_preview_action(act);
+                        true
+                    } else {
+                        false
+                    };
+                    let delay = if restore_after { 450 } else { 150 };
+                    self.pending_thumb_capture = Some((
+                        cid,
+                        Instant::now() + std::time::Duration::from_millis(delay),
+                        restore_after,
+                    ));
+                    self.toast("Retaking outfit thumbnail...", false);
+                }
+            }
             HitAction::UpdateCustomOutfit(cid) => {
                 if self.state.update_custom_outfit(&cid) {
                     self.persist();
-                    self.toast("Updated custom outfit with current clothes", false);
+                    self.pending_thumb_capture = Some((
+                        cid,
+                        Instant::now() + std::time::Duration::from_millis(160),
+                        false,
+                    ));
+                    self.toast("Updated outfit and retaking thumbnail", false);
                 }
             }
             HitAction::DuplicateCustomOutfit(cid) => {
                 if self.state.active_profile().custom_outfits.len() >= 50 {
                     self.toast("Your clothing bag is full (50 outfits). Delete one to duplicate another.", true);
-                } else if self
+                } else if let Some(new_id) = self
                     .state
                     .duplicate_custom_outfit(&cid, now_unix())
-                    .is_some()
                 {
+                    crate::bodysor_thumbs::copy_thumb(&cid, &new_id);
                     self.persist();
                     self.toast("Duplicated custom outfit", false);
                 }
@@ -837,6 +909,8 @@ impl BodySorStudio {
             }
             HitAction::DeleteCustomOutfit(cid) => {
                 if self.state.delete_custom_outfit(&cid) {
+                    crate::bodysor_thumbs::delete_thumb(&cid);
+                    self.thumb_cache.remove(&cid);
                     self.persist();
                     self.toast("Deleted custom outfit", false);
                 }
@@ -853,8 +927,10 @@ impl BodySorStudio {
                 }
             }
             HitAction::SelectCameraPreset(p) => {
+                self.cam_focus = bodysor_core::ui::CameraFocus::Auto;
                 self.cam_preset = p;
                 self.cam_yaw = 0.0;
+                self.cam_pitch = 0.0;
                 self.push_camera();
             }
             HitAction::CameraYaw(d) => {
@@ -862,7 +938,7 @@ impl BodySorStudio {
                 self.push_camera();
             }
             HitAction::CameraZoom(d) => {
-                self.cam_zoom = (self.cam_zoom + d).clamp(0.5, 2.2);
+                self.cam_zoom = (self.cam_zoom + d).clamp(0.45, 2.6);
                 self.push_camera();
             }
             HitAction::SaveCharPrompt => {
@@ -1144,8 +1220,15 @@ impl BodySorStudio {
                 }
                 let worn = self.state.active_profile().all_worn_items();
                 self.state.create_custom_outfit(name, worn, now_unix());
+                if let Some(new_id) = self.state.active_profile().custom_outfits.last().map(|o| o.id.clone()) {
+                    self.pending_thumb_capture = Some((
+                        new_id,
+                        Instant::now() + std::time::Duration::from_millis(180),
+                        false,
+                    ));
+                }
                 self.persist();
-                self.toast("Saved custom outfit", false);
+                self.toast("Saved outfit to clothing bag", false);
             }
             ModalKind::RenameOutfit(cid) => {
                 if !txt.is_empty() && self.state.rename_custom_outfit(&cid, txt) {

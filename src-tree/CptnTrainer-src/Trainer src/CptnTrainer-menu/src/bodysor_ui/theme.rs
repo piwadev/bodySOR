@@ -124,6 +124,8 @@ pub enum HitAction {
     PrimaryPremadeOutfit(String),
     CreateCustomOutfitPrompt,
     EquipCustomOutfit(String),
+    PreviewCustomOutfit(String),
+    RefreshCustomOutfitThumb(String),
     UpdateCustomOutfit(String),
     DuplicateCustomOutfit(String),
     RenameCustomOutfitPrompt(String),

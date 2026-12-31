@@ -346,7 +346,7 @@ pub fn save_bodysor_report(snap: &BodySorReportSnapshot) -> Result<PathBuf, Stri
 
     let mut body = String::with_capacity(16 * 1024);
     body.push_str("================================================================\n");
-    body.push_str(&format!("bodySOR Debug Report — v0.02 (build {BUILD_ID})\n"));
+    body.push_str(&format!("bodySOR Debug Report — v0.03 (build {BUILD_ID})\n"));
     body.push_str(&format!("Generated: {}\n", format_utc_datetime(secs)));
     body.push_str(&format!("Game build: {game_build}\n"));
     body.push_str("================================================================\n\n");

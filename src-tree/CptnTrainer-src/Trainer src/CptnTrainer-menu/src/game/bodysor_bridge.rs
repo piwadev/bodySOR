@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bodysor_core::state::CharacterId;
-use bodysor_core::ui::CameraPreset;
+use bodysor_core::ui::{CameraFocus, CameraPreset};
 
 use super::camera::PreviewCamState;
 use super::metaped::{
@@ -157,7 +157,9 @@ pub enum BridgeCmd {
     SetCamera {
         active: bool,
         preset: CameraPreset,
+        focus: CameraFocus,
         yaw_deg: f32,
+        pitch_deg: f32,
         zoom: f32,
     },
     /// Refresh worn items & active character from the live game ped.
@@ -285,10 +287,17 @@ static BRIDGE: Mutex<BridgeState> = Mutex::new(BridgeState {
     camera: PreviewCamState {
         active: false,
         preset: CameraPreset::FullBody,
+        focus: CameraFocus::Auto,
         yaw_deg: 0.0,
+        pitch_deg: 0.0,
         zoom: 1.0,
         cam_handle: -1,
         smooth_target: None,
+        smooth_dist: None,
+        smooth_fov: None,
+        smooth_yaw_deg: None,
+        smooth_pitch_deg: None,
+        smooth_cam_z_off: None,
     },
     saved_before_preview: None,
     saved_for_toggle: None,
@@ -525,6 +534,34 @@ pub unsafe fn script_tick<F, S>(
 
     // 1. Tick scripted preview camera on the script thread.
     unsafe { b.camera.tick(ped_ref, &mut call_native) };
+    // 1b. While the studio menu is open, block punching, shooting, weapon drawing and
+    // conflicting gameplay actions while keeping camera orbit/look free.
+    if b.camera.active {
+        // PAD::DISABLE_CONTROL_ACTION (GTA VI 1.0.2.1 verified hash)
+        const DISABLE_CONTROL_ACTION: u64 = 0xF863_0943_0166_4992;
+        const BLOCKED_ACTIONS: &[u32] = &[
+            0x07CE_1E61, // attack / shoot
+            0xF84F_A74F, // aim
+            0xB2F3_77E8, // melee / punch
+            0x9469_BE68, // draw weapon
+            0xD084_2EDF, // next weapon
+            0xF78D_7337, // previous weapon
+            0xAC4B_D4F1, // weapon wheel
+            0xF898_2F00, // lock-on
+            0xF63A_17F9, 0x26A1_8F47, 0x09A9_2B8B, // lock-on options
+            0x889A_626F, // vehicle weapon
+            0xF433_0038, 0xD7CA_FCEF, // vehicle attack / aim
+            0xF6BB_7378, 0x424B_D2D2, // interact
+            0x7DCA_9C75, // talk
+            0xB73B_CA77, 0xF19B_E385, // context
+            0x4CF8_71D0, // phone
+            0xE31C_6A41, // map
+            0xE2B5_57A3, // emote wheel
+        ];
+        for &action in BLOCKED_ACTIONS {
+            let _ = call_native(DISABLE_CONTROL_ACTION, &[0, u64::from(action), 0]);
+        }
+    }
 
     // 2. Apply Height (held every frame when > 100%) and Face/Fit bone morphs (rebound when dirty).
     if let Some(ref mp) = mp
@@ -697,12 +734,16 @@ pub unsafe fn script_tick<F, S>(
             BridgeCmd::SetCamera {
                 active,
                 preset,
+                focus,
                 yaw_deg,
+                pitch_deg,
                 zoom,
             } => {
                 b.camera.active = active;
                 b.camera.preset = preset;
+                b.camera.focus = focus;
                 b.camera.yaw_deg = yaw_deg;
+                b.camera.pitch_deg = pitch_deg;
                 b.camera.zoom = zoom;
                 unsafe { b.camera.tick(ped_ref, &mut call_native) };
             }

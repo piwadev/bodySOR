@@ -576,6 +576,58 @@ impl Canvas {
         }
     }
 
+    /// An RGBA picture stretched over the box with antialiased rounded corners.
+    pub(crate) fn picture_rounded(
+        &mut self,
+        img: &[u8],
+        w: usize,
+        h: usize,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        radius: f32,
+    ) {
+        if w == 0 || h == 0 || x1 <= x0 || y1 <= y0 || img.len() < w * h * 4 {
+            return;
+        }
+        let r = radius.max(0.0).min((x1 - x0) as f32 * 0.5).min((y1 - y0) as f32 * 0.5);
+        let (cx, cy) = ((x0 + x1) as f32 * 0.5, (y0 + y1) as f32 * 0.5);
+        let (hx, hy) = ((x1 - x0) as f32 * 0.5 - r, (y1 - y0) as f32 * 0.5 - r);
+        let (dw, dh) = ((x1 - x0).max(1) as f32, (y1 - y0).max(1) as f32);
+        let y_start = y0.max(0);
+        let y_end = y1.min(self.h);
+        let x_start = x0.max(0);
+        let x_end = x1.min(self.w);
+        for y in y_start..y_end {
+            let qy = (y as f32 + 0.5 - cy).abs() - hy;
+            let fy = ((y - y0) as f32 * h as f32 / dh).clamp(0.0, (h - 1) as f32);
+            let (sy, wy) = (fy as usize, fy.fract());
+            let sy1 = (sy + 1).min(h - 1);
+            for x in x_start..x_end {
+                let qx = (x as f32 + 0.5 - cx).abs() - hx;
+                let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+                let d = outside + qx.max(qy).min(0.0) - r;
+                let mask = (0.5 - d).clamp(0.0, 1.0);
+                if mask <= 0.0 {
+                    continue;
+                }
+                let fx = ((x - x0) as f32 * w as f32 / dw).clamp(0.0, (w - 1) as f32);
+                let (sx, wx) = (fx as usize, fx.fract());
+                let sx1 = (sx + 1).min(w - 1);
+                let px = |yy: usize, xx: usize, i: usize| f32::from(img[(yy * w + xx) * 4 + i]);
+                let mut c = [0u8; 4];
+                for (i, out) in c.iter_mut().enumerate() {
+                    let top = px(sy, sx, i) * (1.0 - wx) + px(sy, sx1, i) * wx;
+                    let bot = px(sy1, sx, i) * (1.0 - wx) + px(sy1, sx1, i) * wx;
+                    *out = (top * (1.0 - wy) + bot * wy) as u8;
+                }
+                let a = ((f32::from(c[3]) * mask).round() as u8);
+                c[3] = 255;
+                self.blend(x, y, c, a);
+            }
+        }
+    }
     fn banner(
         &mut self,
         img: &[u8],

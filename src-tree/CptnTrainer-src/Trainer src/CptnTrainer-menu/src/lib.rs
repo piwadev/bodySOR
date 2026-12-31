@@ -38,6 +38,7 @@
 pub mod actions;
 pub mod bodysor_ui;
 pub mod bodysor_breadcrumbs;
+pub mod bodysor_thumbs;
 pub mod aimbot;
 pub mod skeleton;
 #[cfg(windows)]

@@ -715,7 +715,8 @@ impl BodySorStudio {
             HitAction::CreateCustomOutfitPrompt,
         );
 
-        let list_y = y + top_h + sc(16.0, s);
+        fill_rect(cv, x, y + top_h + sc(10.0, s), w, 1, HAIRLINE);
+        let list_y = y + top_h + sc(22.0, s);
         let list_h = (y + h - list_y).max(sc(80.0, s));
 
         match self.outfits_subtab {
@@ -728,7 +729,7 @@ impl BodySorStudio {
                     .filter(|o| o.enabled && o.gender.matches(g))
                     .cloned()
                     .collect();
-                let row_h = sc(64.0, s);
+                let row_h = sc(68.0, s);
                 let visible = (list_h / row_h).max(1) as usize;
                 self.last_list_total = outfits.len();
                 self.last_list_visible = visible;
@@ -761,7 +762,7 @@ impl BodySorStudio {
                         cv,
                         &fonts.heading,
                         x + sc(14.0, s),
-                        ry + sc(10.0, s),
+                        ry + sc(26.0, s),
                         max_tw,
                         &o.name,
                         TEXT_PRI,
@@ -775,7 +776,7 @@ impl BodySorStudio {
                         cv,
                         &fonts.small,
                         x + sc(14.0, s),
-                        ry + sc(35.0, s),
+                        ry + sc(48.0, s),
                         max_tw,
                         &sub,
                         TEXT_SEC,
@@ -788,7 +789,7 @@ impl BodySorStudio {
                     } else {
                         format!("Buy ${eff_price}")
                     };
-                    let by = ry + sc(16.0, s);
+                    let by = ry + (row_h - sc(30.0, s)) / 2;
                     let bh = sc(30.0, s);
                     let btn_hov = mx >= btn_x && mx < btn_x + btn_w && my >= by && my < by + bh;
                     if sel || hov || btn_hov {
@@ -807,7 +808,7 @@ impl BodySorStudio {
                         );
                     } else {
                         let price = if owned || eff_price == 0 { "Owned".to_string() } else { format!("${eff_price}") };
-                        draw_text_right(cv, &fonts.body, x + w - pad, ry + sc(22.0, s), &price, TEXT_SEC);
+                        draw_text_right(cv, &fonts.body, x + w - pad, baseline_center(ry, row_h, &fonts.body), &price, TEXT_SEC);
                         self.hits.push(HitBox { x0: btn_x, y0: by, x1: btn_x + btn_w, y1: by + bh, action: HitAction::PrimaryPremadeOutfit(o.id.clone()) });
                     }
                     self.hits.push(HitBox {
@@ -830,72 +831,149 @@ impl BodySorStudio {
             OutfitsSubTab::Custom => {
                 let outfits = self.state.active_profile().custom_outfits.clone();
                 if outfits.is_empty() {
-                    cv.text(&fonts.body, x + sc(16.0, s), list_y + sc(22.0, s), "Your clothing bag is empty. Put a look together, then choose Save current look.", TEXT_SEC);
+                    self.paint_empty_state(
+                        cv, x, list_y, w, list_h,
+                        "Clothing bag is empty",
+                        "Put a look together, then choose Save current look to capture it here.",
+                        fonts,
+                    );
                     return;
                 }
-                let row_h = sc(62.0, s);
+                let row_h = sc(92.0, s);
                 let visible = (list_h / row_h).max(1) as usize;
                 self.last_list_total = outfits.len();
                 self.last_list_visible = visible;
                 let scroll = self.outfit_scroll.clamp(outfits.len(), visible);
+                let active_preview_name = self.preview.active_target().map(|t| t.label.clone());
                 for (slot, o) in outfits.iter().skip(scroll).take(visible).enumerate() {
                     let ry = list_y + (slot as i32) * row_h;
                     self.begin_list_row(scroll + slot);
+                    if slot > 0 {
+                        fill_rect(cv, x, ry, w, 1, HAIRLINE);
+                    }
                     let hov = mx >= x && mx < x + w && my >= ry && my < ry + row_h;
-                    if hov {
-                        fill_round(cv, x, ry + sc(2.0, s), w, row_h - sc(4.0, s), sc(10.0, s) as f32, [255, 255, 255, 9]);
+                    let is_prev = active_preview_name.as_deref() == Some(o.name.as_str());
+                    if is_prev {
+                        fill_round(cv, x, ry + sc(4.0, s), w, row_h - sc(8.0, s), sc(10.0, s) as f32, BG_SELECTED);
+                        fill_round(cv, x + sc(4.0, s), ry + row_h / 2 - sc(14.0, s), sc(3.0, s).max(2), sc(28.0, s), 1.5, RED);
+                    } else if hov {
+                        fill_round(cv, x, ry + sc(4.0, s), w, row_h - sc(8.0, s), sc(10.0, s) as f32, [255, 255, 255, 9]);
                     }
 
+                    // 64x64 rounded outfit thumbnail on the left
+                    let tsz = sc(64.0, s);
+                    let tx = x + sc(12.0, s);
+                    let ty = ry + (row_h - tsz) / 2;
+                    let trad = sc(10.0, s) as f32;
+                    if let Some(img) = self.get_thumb(&o.id) {
+                        cv.picture_rounded(
+                            &img.rgba,
+                            img.w as usize,
+                            img.h as usize,
+                            tx,
+                            ty,
+                            tx + tsz,
+                            ty + tsz,
+                            trad,
+                        );
+                        stroke_round(cv, tx, ty, tsz, tsz, trad, 1.0, [255, 255, 255, 22]);
+                    } else {
+                        fill_round(cv, tx, ty, tsz, tsz, trad, BG_SURFACE);
+                        stroke_round(cv, tx, ty, tsz, tsz, trad, 1.0, [255, 255, 255, 16]);
+                        let isz = sc(22.0, s);
+                        draw_tab_icon(cv, MainTab::Outfits, tx + (tsz - isz) / 2, ty + (tsz - isz) / 2, isz, TEXT_MUTED);
+                    }
+
+                    // Clicking the thumbnail previews the outfit
+                    self.hits.push(HitBox {
+                        x0: tx,
+                        y0: ty,
+                        x1: tx + tsz,
+                        y1: ty + tsz,
+                        action: HitAction::PreviewCustomOutfit(o.id.clone()),
+                    });
+
+                    let text_x = tx + tsz + sc(14.0, s);
+                    let right_edge = x + w - sc(12.0, s);
+                    let piece_txt = if o.items.len() == 1 {
+                        "1 piece".to_string()
+                    } else {
+                        format!("{} pieces", o.items.len())
+                    };
+                    let meta_txt = if is_prev {
+                        format!("Previewing   ·   {piece_txt}")
+                    } else {
+                        piece_txt
+                    };
+                    let meta_w = fonts.small.measure(&meta_txt) as i32;
+                    draw_text_right(
+                        cv,
+                        &fonts.small,
+                        right_edge,
+                        ry + sc(30.0, s),
+                        &meta_txt,
+                        if is_prev { [235, 190, 120, 255] } else { TEXT_MUTED },
+                    );
+                    let max_tw = (right_edge - meta_w - sc(12.0, s) - text_x).max(sc(80.0, s));
+                    draw_text_clipped(
+                        cv,
+                        &fonts.heading,
+                        text_x,
+                        ry + sc(31.0, s),
+                        max_tw,
+                        &o.name,
+                        TEXT_PRI,
+                    );
+
+                    // Clean action row below the title
                     let bh = sc(28.0, s);
-                    let by = ry + sc(17.0, s);
-                    let gap = sc(2.0, s);
+                    let by = ry + sc(49.0, s);
+                    let mut ax = text_x;
+                    let wear_lbl = "Wear";
+                    let wear_w = fonts.small.measure(wear_lbl) as i32 + sc(22.0, s);
+                    let wear_hov = mx >= ax && mx < ax + wear_w && my >= by && my < by + bh;
+                    draw_button(
+                        cv,
+                        &mut self.hits,
+                        &fonts.small,
+                        ax,
+                        by,
+                        wear_w,
+                        bh,
+                        wear_lbl,
+                        hov || is_prev,
+                        wear_hov,
+                        HitAction::EquipCustomOutfit(o.id.clone()),
+                    );
+                    ax += wear_w + sc(6.0, s);
                     let actions: [(&str, HitAction); 5] = [
-                        ("Delete", HitAction::DeleteCustomOutfit(o.id.clone())),
-                        ("Duplicate", HitAction::DuplicateCustomOutfit(o.id.clone())),
-                        ("Rename", HitAction::RenameCustomOutfitPrompt(o.id.clone())),
+                        (if is_prev { "Stop preview" } else { "Preview" }, HitAction::PreviewCustomOutfit(o.id.clone())),
+                        ("Refresh", HitAction::RefreshCustomOutfitThumb(o.id.clone())),
                         ("Update", HitAction::UpdateCustomOutfit(o.id.clone())),
-                        ("Wear", HitAction::EquipCustomOutfit(o.id.clone())),
+                        ("Rename", HitAction::RenameCustomOutfitPrompt(o.id.clone())),
+                        ("Delete", HitAction::DeleteCustomOutfit(o.id.clone())),
                     ];
-                    let mut rx = x + w - pad;
                     for (lbl, act) in actions.into_iter() {
-                        let bw = fonts.small.measure(lbl) as i32 + sc(18.0, s);
-                        rx -= bw;
-                        let bh_hov = mx >= rx && mx < rx + bw && my >= by && my < by + bh;
+                        let bw = fonts.small.measure(lbl) as i32 + sc(16.0, s);
+                        if ax + bw > right_edge + sc(4.0, s) {
+                            break;
+                        }
+                        let bh_hov = mx >= ax && mx < ax + bw && my >= by && my < by + bh;
                         draw_quiet_button(
                             cv,
                             &mut self.hits,
                             &fonts.small,
-                            rx,
+                            ax,
                             by,
                             bw,
                             bh,
                             lbl,
                             bh_hov,
-                            if lbl == "Wear" { TEXT_PRI } else { TEXT_SEC },
+                            TEXT_SEC,
                             act,
                         );
-                        rx -= gap;
+                        ax += bw + sc(2.0, s);
                     }
-
-                    let max_tw = (rx - x - sc(22.0, s)).max(sc(60.0, s));
-                    draw_text_clipped(
-                        cv,
-                        &fonts.heading,
-                        x + sc(14.0, s),
-                        ry + sc(10.0, s),
-                        max_tw,
-                        &o.name,
-                        TEXT_PRI,
-                    );
-                    draw_text_clipped(
-                        cv,
-                        &fonts.small,
-                        x + sc(14.0, s),
-                        ry + sc(34.0, s),
-                        max_tw,
-                        &format!("{} items", o.items.len()),
-                        TEXT_MUTED,
-                    );
                 }
                 if outfits.len() > visible {
                     let sb_x = x + w - sc(5.0, s);

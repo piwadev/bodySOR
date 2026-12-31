@@ -133,6 +133,77 @@ impl StoreFilter {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CameraFocus {
+    #[default]
+    Auto,
+    FullBody,
+    Head,
+    Face,
+    Torso,
+    Hands,
+    Legs,
+    Feet,
+}
+
+impl CameraFocus {
+    /// Maps a catalog category key to its natural camera focus point.
+    pub fn for_category_key(key: &str) -> Self {
+        match key {
+            "Hats & Caps"
+            | "Helmets"
+            | "Hairstyles"
+            | "Hair Color"
+            | "Headphones & Earbuds" => Self::Head,
+
+            "Masks"
+            | "Glasses"
+            | "Facial Hair"
+            | "Facial Hair & Brow Color"
+            | "Eyebrows"
+            | "Makeup"
+            | "Piercings & Earrings"
+            | "Grills" => Self::Face,
+
+            "T-Shirts & Tops"
+            | "Shirts"
+            | "Sweatshirts"
+            | "Hoodies"
+            | "Jackets & Coats"
+            | "Vests & Gilets"
+            | "Bras & Bikini Tops"
+            | "Necklaces & Chains"
+            | "Bags"
+            | "Body Armor"
+            | "Chest Hair" => Self::Torso,
+
+            "Watches" | "Bracelets" | "Rings" | "Gloves" | "Nails" => Self::Hands,
+
+            "Pants"
+            | "Shorts"
+            | "Skirts"
+            | "Bikini Bottoms & Leggings"
+            | "Leggings" => Self::Legs,
+
+            "Shoes" | "Socks" => Self::Feet,
+
+            _ => Self::FullBody,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto | Self::FullBody => "Full",
+            Self::Head => "Head",
+            Self::Face => "Face",
+            Self::Torso => "Torso",
+            Self::Hands => "Hands",
+            Self::Legs => "Legs",
+            Self::Feet => "Feet",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CameraPreset {
     Front,

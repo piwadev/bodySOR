@@ -1,5 +1,22 @@
 # bodySOR Changelog
 
+## v0.03
+
+### Added
+- Category camera focus points: picking a category smoothly frames that part of your character (headgear to head, glasses and masks to face, tops and jackets to torso, gloves and watches to hands, pants to legs, shoes to feet). You can still zoom in and out from any focus point.
+- Free camera look while the studio is open: hold right mouse and drag, or move the right stick on a controller, to orbit around your character without clashing with menu clicks. Scrolling over the character area zooms the camera.
+- Combat and weapon actions (punching, shooting, aiming, drawing or switching weapons, weapon wheel, phone, map, emote wheel) are blocked while the studio is open so menu clicks never trigger gameplay actions.
+- Outfit thumbnails in the clothing bag: saving or updating an outfit captures your character without the menu, saves a cropped thumbnail locally, and caches it in memory so browsing stays fast.
+- Refresh button on each clothing bag outfit retakes its thumbnail, and Preview lets you try an outfit on your character before wearing it.
+
+### Changed
+- Redesigned clothing bag rows with rounded thumbnails, proper top padding below the tab row, taller rows, hairline dividers, and a clean action bar.
+- Keyboard and controller focus outlines now appear only when navigating with keys or a controller, keeping the interface cleaner for mouse users.
+
+### Fixed
+- Fixed the first row on the Outfits and Clothing bag pages sitting too close to the tab bar.
+- Fixed the stray outline around the Outfit sets tab and other first controls when opening a page with the mouse.
+
 ## v0.02
 
 ### Changed

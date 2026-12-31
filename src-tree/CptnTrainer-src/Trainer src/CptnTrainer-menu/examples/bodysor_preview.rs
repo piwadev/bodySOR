@@ -14,7 +14,7 @@ fn save_shot(studio: &mut BodySorStudio, w: u32, h: u32, fonts: &StudioFonts, pa
 }
 
 fn main() {
-    let out_dir = PathBuf::from(r"Z:\workspace\bodysor\preview\v0.02");
+    let out_dir = PathBuf::from(r"Z:\workspace\bodysor\preview\v0.03");
     let _ = std::fs::create_dir_all(&out_dir);
 
     let (w, h) = (1920u32, 1080u32);
@@ -134,7 +134,46 @@ fn main() {
             });
         }
     }
+    // Seed sample outfit thumbnails into cache so the clothing bag preview shows real thumbnails + placeholder.
+    {
+        let make_portrait = |bg_top: [u8; 3], bg_bot: [u8; 3], jacket: [u8; 3]| -> cptn_trainer_menu::bodysor_thumbs::ThumbImage {
+            let sz = 128u32;
+            let mut rgba = vec![0u8; (sz * sz * 4) as usize];
+            for y in 0..sz {
+                let t = y as f32 / (sz - 1) as f32;
+                for x in 0..sz {
+                    let idx = ((y * sz + x) * 4) as usize;
+                    let mut r = bg_top[0] as f32 * (1.0 - t) + bg_bot[0] as f32 * t;
+                    let mut g = bg_top[1] as f32 * (1.0 - t) + bg_bot[1] as f32 * t;
+                    let mut b = bg_top[2] as f32 * (1.0 - t) + bg_bot[2] as f32 * t;
+                    let fx = (x as f32 - 64.0) / 64.0;
+                    let fy = (y as f32 - 64.0) / 64.0;
+                    // Soft silhouette of head + shoulders/torso
+                    let head = (fx * fx) / 0.055 + ((fy + 0.42) * (fy + 0.42)) / 0.075;
+                    let torso = (fx * fx) / 0.24 + ((fy - 0.35) * (fy - 0.35)) / 0.55;
+                    if head < 1.0 {
+                        r = 212.0 - fy * 25.0; g = 172.0 - fy * 20.0; b = 148.0 - fy * 18.0;
+                    } else if torso < 1.0 && fy > -0.18 {
+                        r = jacket[0] as f32; g = jacket[1] as f32; b = jacket[2] as f32;
+                    }
+                    rgba[idx] = r.clamp(0.0, 255.0) as u8;
+                    rgba[idx + 1] = g.clamp(0.0, 255.0) as u8;
+                    rgba[idx + 2] = b.clamp(0.0, 255.0) as u8;
+                    rgba[idx + 3] = 255;
+                }
+            }
+            cptn_trainer_menu::bodysor_thumbs::ThumbImage { w: sz, h: sz, rgba }
+        };
+        studio.thumb_cache.insert("bag0".into(), Some(make_portrait([42, 46, 58], [20, 22, 28], [168, 44, 56])));
+        studio.thumb_cache.insert("bag1".into(), Some(make_portrait([54, 72, 92], [28, 38, 52], [220, 198, 162])));
+        studio.thumb_cache.insert("bag2".into(), None);
+        let _ = studio.preview.apply_manual(PreviewTarget {
+            items: vec![1, 2, 3],
+            label: "Evening Streetwear".into(),
+        });
+    }
     save_shot(&mut studio, w, h, &fonts, &out_dir.join("14_clothing_bag.png"));
+    let _ = studio.preview.cancel();
     studio.outfits_subtab = cptn_trainer_menu::bodysor_ui::OutfitsSubTab::PreMade;
     studio.modal = cptn_trainer_menu::bodysor_ui::ModalKind::ConfirmBuyAll(2);
     studio.tab = MainTab::Store;

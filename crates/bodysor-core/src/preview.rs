@@ -25,6 +25,10 @@ pub struct PreviewController {
 }
 
 impl PreviewController {
+    pub fn active_target(&self) -> Option<&PreviewTarget> {
+        self.active.as_ref()
+    }
+
     pub fn new() -> Self {
         Self::default()
     }

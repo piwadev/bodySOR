@@ -151,7 +151,8 @@ impl BodySorStudio {
         self.focus_state.before_row = None;
         self.list_context = self.current_list_context();
 
-        if let Some(fi) = self.focused_hit
+        if self.keyboard_focus_visible
+            && let Some(fi) = self.focused_hit
             && let Some(hb) = self.hits.get(fi)
         {
             let fw = (hb.x1 - hb.x0).max(1);

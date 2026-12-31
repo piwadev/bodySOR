@@ -66,6 +66,8 @@ pub const SHOT: u32 = 2;
 pub const LUA_DRAW: u32 = 4;
 /// [`work`]: a picture of an object or a menu entry is asked for.
 pub const THUMB: u32 = 8;
+/// [`work`]: a bodySOR outfit thumbnail capture is asked for.
+pub const BODYSOR_THUMB: u32 = 16;
 
 /// What a present has to do for the menu: 0 while it is closed and no
 /// screenshot is asked for, so that such a present pays this one load.
@@ -581,6 +583,29 @@ pub fn take_thumbnail() -> Option<ThumbAsk> {
     asked.take()
 }
 
+
+/// A bodySOR outfit thumbnail asked for: `(outfit_id, destination_path)`.
+static BODYSOR_THUMB_ASKED: Mutex<Option<(String, PathBuf)>> = Mutex::new(None);
+static BODYSOR_THUMB_DONE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub fn ask_bodysor_thumb(outfit_id: String, path: PathBuf) {
+    *BODYSOR_THUMB_ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some((outfit_id, path));
+    set_work(BODYSOR_THUMB, true);
+}
+
+pub fn take_bodysor_thumb() -> Option<(String, PathBuf)> {
+    let mut asked = BODYSOR_THUMB_ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    set_work(BODYSOR_THUMB, false);
+    asked.take()
+}
+
+pub fn notify_bodysor_thumb_done(outfit_id: String) {
+    BODYSOR_THUMB_DONE.lock().unwrap_or_else(|e| e.into_inner()).push(outfit_id);
+}
+
+pub fn take_bodysor_thumb_done() -> Vec<String> {
+    std::mem::take(&mut *BODYSOR_THUMB_DONE.lock().unwrap_or_else(|e| e.into_inner()))
+}
 /// The folder screenshots go to: `CPTNTRAINER_SCREENSHOTS`, else `screenshots`
 /// in the trainer's own folder.
 pub fn screenshot_folder() -> PathBuf {
